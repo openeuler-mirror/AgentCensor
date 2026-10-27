@@ -6,6 +6,7 @@ members = [
     "cmd/censorfsctl",
     "cmd/censorfs-mounter",
     "cmd/censorfs",
+    "cmd/censorfs-bench",
 ]
 
 [workspace.package]
