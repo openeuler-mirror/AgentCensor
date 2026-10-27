@@ -38,6 +38,7 @@ const PLUGIN_EVENT_TYPES = [
   'variant-validated',
   'variant-failed',
   'variant-published',
+  'variant-exported',
   'variant-aborted',
   'variant-stale',
   'isolation-fallback',
@@ -127,6 +128,9 @@ export function normalizeConfig(config) {
     childCommand: resolveChildCommand(config.childCommand),
     childArgs,
     controlPlaneCwd: config.controlPlaneCwd,
+    // publish 落地：发布成功后把 candidate 相对 baseline 的变更导出到宿主目录
+    workspaceRoot: config.workspaceRoot ?? config.controlPlaneCwd,
+    publishExport: config.publishExport !== false,
     provider: config.provider,
     model: config.model,
     maxTokens: config.maxTokens,

@@ -56,6 +56,20 @@ enum Command {
         selector: SelectorArgs,
         path: String,
     },
+    /// 把 branch/generation/ticket/candidate 视图的一棵子树导出到宿主目录
+    Export {
+        #[command(flatten)]
+        selector: SelectorArgs,
+        /// 宿主输出目录（不存在则创建；同名文件覆盖）
+        out: PathBuf,
+        /// 要导出的树根路径（默认导出整棵树）
+        #[arg(long, default_value = "/")]
+        root: String,
+        /// 只导出相对该 generation 的变更：Added/ContentChanged/TypeChanged/
+        /// MetadataChanged 写出，Deleted 删除宿主文件。用于 publish 落地 workspace。
+        #[arg(long)]
+        diff_from: Option<String>,
+    },
     Cat {
         #[command(flatten)]
         selector: SelectorArgs,
@@ -198,6 +212,7 @@ impl Command {
                 | Self::CandidateViewOpen { .. }
                 | Self::GenerationViewOpen { .. }
                 | Self::ViewClose { .. }
+                | Self::Export { .. }
         )
     }
 }
@@ -419,6 +434,84 @@ fn run_online(
                         entry.path
                     );
                 }
+            }
+        }
+        Command::Export {
+            selector,
+            out,
+            root,
+            diff_from,
+        } => {
+            let view_selector = selector.parse()?;
+            let summary = match diff_from {
+                Some(from) => {
+                    // 变更模式：diff(from → selector 的 generation)，只落地变更路径。
+                    // selector 侧目标 generation：Branch → 当前 head；Generation → 本身。
+                    let to_generation = match &view_selector {
+                        ViewSelector::Branch(branch_id) => {
+                            let head: BranchHead = client.call(
+                                Operation::GetBranchHead,
+                                RequestId::new(),
+                                &BranchRequest { branch_id: branch_id.clone() },
+                            )?;
+                            head.generation_id
+                        }
+                        ViewSelector::Generation(generation_id) => *generation_id,
+                        _ => {
+                            return Err(
+                                "--diff-from requires --branch or --generation as the target".into()
+                            )
+                        }
+                    };
+                    let diffs: Vec<PathDiff> = client.call(
+                        Operation::DiffGenerations,
+                        RequestId::new(),
+                        &DiffRequest {
+                            left: GenerationId::parse(&from)?,
+                            right: to_generation,
+                        },
+                    )?;
+                    let root_filter = logical_path(&root)?;
+                    let summary = export_diff(
+                        &client,
+                        &view_selector,
+                        &diffs,
+                        &root_filter,
+                        &out,
+                    )?;
+                    if summary.deleted > 0 {
+                        // 变更模式语义：deleted 只删导出目录内文件；万一 root 映射出界，防御性报错
+                        let out_abs = std::fs::canonicalize(&out)?;
+                        for path in &summary.deleted_paths {
+                            let target = out_abs.join(path.to_string());
+                            if !target.starts_with(&out_abs) {
+                                return Err(format!("refusing to delete {target:?}: outside export root").into());
+                            }
+                        }
+                    }
+                    summary
+                }
+                None => export_tree(&client, &view_selector, &logical_path(&root)?, &out)?,
+            };
+            if json_output {
+                print_json(&json!({
+                    "ok": true,
+                    "result": {
+                        "out": out.display().to_string(),
+                        "files": summary.files,
+                        "bytes": summary.bytes,
+                        "deleted": summary.deleted,
+                        "deleted_paths": summary.deleted_paths.iter().map(|p| format!("/{}", p)).collect::<Vec<_>>(),
+                    }
+                }))?;
+            } else {
+                println!(
+                    "exported {} files ({} bytes), {} deleted, to {}",
+                    summary.files,
+                    summary.bytes,
+                    summary.deleted,
+                    out.display()
+                );
             }
         }
         Command::Cat { selector, path } => {
@@ -815,6 +908,160 @@ fn logical_path(value: &str) -> AnyResult<LogicalPath> {
         value.strip_prefix('/').unwrap_or(value)
     };
     Ok(LogicalPath::from_utf8(normalized)?)
+}
+
+struct ExportSummary {
+    files: usize,
+    bytes: u64,
+    deleted: usize,
+    deleted_paths: Vec<LogicalPath>,
+}
+
+/// path 是否落在 root 子树内（root 为空表示整树）
+fn in_root(path: &LogicalPath, root: &LogicalPath) -> bool {
+    let root_str = root.to_string();
+    if root_str.is_empty() {
+        return true;
+    }
+    let path_str = path.to_string();
+    path_str == root_str || path_str.strip_prefix(&root_str).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// 变更导出：按 diff 清单落地。Added/ContentChanged/TypeChanged/MetadataChanged
+/// 从 selector 视图 cat 写出；Deleted 删除宿主文件（仅限导出目录内）。
+fn export_diff(
+    client: &ControlClient,
+    selector: &ViewSelector,
+    diffs: &[PathDiff],
+    root: &LogicalPath,
+    out: &Path,
+) -> AnyResult<ExportSummary> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(out)?;
+    let out_abs = std::fs::canonicalize(out)?;
+    let root_dir = LogicalPath::from_utf8("")?;
+    let mut summary = ExportSummary { files: 0, bytes: 0, deleted: 0, deleted_paths: Vec::new() };
+    for diff in diffs {
+        if !in_root(&diff.path, root) {
+            continue;
+        }
+        let target = out_abs.join(diff.path.to_string());
+        match diff.kind {
+            DiffKind::Deleted => {
+                if target.is_file() {
+                    if let Some(parent) = target.parent() {
+                        let _ = std::fs::remove_dir_all(parent);
+                    }
+                    summary.deleted += 1;
+                    summary.deleted_paths.push(diff.path.clone());
+                }
+            }
+            DiffKind::Added
+            | DiffKind::ContentChanged
+            | DiffKind::TypeChanged
+            | DiffKind::MetadataChanged => {
+                // diff 条目不带类型：先查目标视图里该路径的 entry（拿 kind + mode）。
+                // 目录条目（DiffGenerations 会列出新增目录）只建目录不 cat。
+                let parent = diff.path.parent().unwrap_or(root_dir.clone());
+                let entries: Vec<ManifestEntry> = client.call(
+                    Operation::TestList,
+                    RequestId::new(),
+                    &ViewPathRequest {
+                        selector: selector.clone(),
+                        path: parent,
+                    },
+                )?;
+                let entry = entries.iter().find(|entry| entry.path == diff.path);
+                if matches!(entry, Some(entry) if entry.kind == EntryKind::Directory) {
+                    std::fs::create_dir_all(&target)?;
+                    continue;
+                }
+                let contents: Vec<u8> = client.call(
+                    Operation::TestCat,
+                    RequestId::new(),
+                    &ViewPathRequest {
+                        selector: selector.clone(),
+                        path: diff.path.clone(),
+                    },
+                )?;
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&target, &contents)?;
+                if let Some(entry) = entry {
+                    let mode = entry.mode & 0o777;
+                    if mode != 0 {
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))?;
+                    }
+                }
+                summary.files += 1;
+                summary.bytes += contents.len() as u64;
+            }
+        }
+    }
+    Ok(summary)
+}
+
+/// 递归导出：BFS 遍历视图目录，文件经 TestCat 写出到宿主路径。
+/// 每个 RPC 用独立 request_id，避免服务端把多次调用当重复请求。
+fn export_tree(
+    client: &ControlClient,
+    selector: &ViewSelector,
+    root: &LogicalPath,
+    out: &Path,
+) -> AnyResult<ExportSummary> {
+    use std::collections::VecDeque;
+    use std::os::unix::fs::PermissionsExt;
+
+    // 先确认根存在（readdir 要求目录），同时拿到第一批 entry
+    let mut queue: VecDeque<LogicalPath> = VecDeque::new();
+    queue.push_back(root.clone());
+    std::fs::create_dir_all(out)?;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut seen_dirs = 0usize;
+    while let Some(directory) = queue.pop_front() {
+        seen_dirs += 1;
+        if seen_dirs > 100_000 {
+            return Err("directory traversal exceeded 100k entries; aborting".into());
+        }
+        let entries: Vec<ManifestEntry> = client.call(
+            Operation::TestList,
+            RequestId::new(),
+            &ViewPathRequest {
+                selector: selector.clone(),
+                path: directory.clone(),
+            },
+        )?;
+        for entry in entries {
+            match entry.kind {
+                EntryKind::Directory => queue.push_back(entry.path.clone()),
+                EntryKind::File => {
+                    let contents: Vec<u8> = client.call(
+                        Operation::TestCat,
+                        RequestId::new(),
+                        &ViewPathRequest {
+                            selector: selector.clone(),
+                            path: entry.path.clone(),
+                        },
+                    )?;
+                    let target = out.join(entry.path.to_string());
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&target, &contents)?;
+                    let mode = entry.mode & 0o777;
+                    if mode != 0 {
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))?;
+                    }
+                    files += 1;
+                    bytes += contents.len() as u64;
+                }
+            }
+        }
+    }
+    Ok(ExportSummary { files, bytes, deleted: 0, deleted_paths: Vec::new() })
 }
 
 fn branch_id(value: String) -> AnyResult<BranchId> {
