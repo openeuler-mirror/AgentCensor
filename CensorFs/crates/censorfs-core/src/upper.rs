@@ -31,7 +31,10 @@ impl UpperDirectory {
             match self.open_child(&name, true) {
                 Ok(mut file) => {
                     file.write_all(data)?;
-                    file.sync_all()?;
+                    // No per-write fsync: ticket upper objects are ephemeral
+                    // until harvest; `sync_private_state` fsyncs every overlay
+                    // object at the freeze boundary, which is the durability
+                    // point of a ticket.
                     return Ok((name, data.len() as u64));
                 }
                 Err(error) if error.code == ErrorCode::AlreadyExistsDifferent => continue,
