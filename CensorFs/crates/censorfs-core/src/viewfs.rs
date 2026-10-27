@@ -820,6 +820,38 @@ impl ViewEngine {
         ticket.append_delta(DeltaOp::Mkdir, path, None, Some(entry))
     }
 
+    /// Collect direct children of `directory` using a BTreeMap range scan
+    /// over its subtree (O(subtree)) instead of walking every manifest entry.
+    fn direct_children<V>(
+        directory: &LogicalPath,
+        entries: &BTreeMap<LogicalPath, V>,
+        paths: &mut BTreeSet<LogicalPath>,
+    ) {
+        if directory.is_root() {
+            // Path ordering is lexicographic over full bytes, so root children
+            // are interleaved with their subtrees; a full scan is required.
+            for path in entries.keys() {
+                if path.parent().as_ref() == Some(directory) {
+                    paths.insert(path.clone());
+                }
+            }
+            return;
+        }
+        let mut prefix = directory.as_bytes().to_vec();
+        prefix.push(b'/');
+        let Ok(lower) = LogicalPath::new(prefix.clone()) else {
+            return;
+        };
+        for (path, _) in entries.range(lower..) {
+            if !path.as_bytes().starts_with(&prefix) {
+                break;
+            }
+            if path.parent().as_ref() == Some(directory) {
+                paths.insert(path.clone());
+            }
+        }
+    }
+
     pub fn readdir(&self, view_id: ViewId, directory: &LogicalPath) -> Result<Vec<ManifestEntry>> {
         let view = self.context(view_id)?;
         let dir = Self::lookup_in(&view, directory)
@@ -828,17 +860,10 @@ impl ViewEngine {
             return Err(CensorFsError::bad_request("path is not a directory"));
         }
         let mut paths = BTreeSet::new();
-        for path in view.manifest.entries.keys() {
-            if path.parent().as_ref() == Some(directory) {
-                paths.insert(path.clone());
-            }
-        }
+        Self::direct_children(directory, &view.manifest.entries, &mut paths);
         if let Some(ticket) = &view.ticket {
-            for path in ticket.overlay.read().keys() {
-                if path.parent().as_ref() == Some(directory) {
-                    paths.insert(path.clone());
-                }
-            }
+            let overlay = ticket.overlay.read();
+            Self::direct_children(directory, &overlay, &mut paths);
         }
         Ok(paths
             .into_iter()
