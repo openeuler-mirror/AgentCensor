@@ -5,7 +5,9 @@ use crate::model::*;
 use crate::persist::Persistence;
 use crate::upper::UpperDirectory;
 use serde::{Deserialize, Serialize};
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct ManifestMergePlan {
@@ -22,14 +24,56 @@ struct ObjectRecord {
     data: Vec<u8>,
 }
 
+/// Content-addressed objects are immutable, so verified reads can be cached.
+/// The cache is bounded by both entry count and total retained bytes.
+#[derive(Debug, Default)]
+struct ObjectCache {
+    map: HashMap<(ObjectId, Digest), Arc<Vec<u8>>>,
+    order: VecDeque<(ObjectId, Digest)>,
+    bytes: usize,
+}
+
+impl ObjectCache {
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    fn get(&mut self, key: (ObjectId, Digest)) -> Option<Arc<Vec<u8>>> {
+        self.map.get(&key).cloned()
+    }
+
+    fn insert(&mut self, key: (ObjectId, Digest), value: Arc<Vec<u8>>) {
+        if value.len() > Self::MAX_BYTES {
+            return;
+        }
+        while self.map.len() >= Self::MAX_ENTRIES
+            || (self.bytes + value.len() > Self::MAX_BYTES && !self.order.is_empty())
+        {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.map.remove(&evicted) {
+                self.bytes = self.bytes.saturating_sub(removed.len());
+            }
+        }
+        if self.map.insert(key, Arc::clone(&value)).is_none() {
+            self.bytes += value.len();
+        }
+        self.order.push_back(key);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VersionStore {
     persist: Persistence,
+    cache: Arc<Mutex<ObjectCache>>,
 }
 
 impl VersionStore {
     pub fn new(persist: Persistence) -> Self {
-        Self { persist }
+        Self {
+            persist,
+            cache: Arc::new(Mutex::new(ObjectCache::default())),
+        }
     }
 
     pub fn write_object(&self, data: &[u8]) -> Result<(ObjectId, Digest)> {
@@ -55,6 +99,10 @@ impl VersionStore {
     }
 
     pub fn read_object(&self, object_id: ObjectId, expected: Digest) -> Result<Vec<u8>> {
+        let key = (object_id, expected);
+        if let Some(cached) = self.cache.lock().get(key) {
+            return Ok((*cached).clone());
+        }
         let record: ObjectRecord = self
             .persist
             .read_record(&self.persist.object_path(object_id), RecordKind::Object)?;
@@ -66,7 +114,9 @@ impl VersionStore {
                 "object {object_id} failed validation"
             )));
         }
-        Ok(record.data)
+        let shared = Arc::new(record.data);
+        self.cache.lock().insert(key, Arc::clone(&shared));
+        Ok((*shared).clone())
     }
 
     pub fn validate_object(&self, object_id: ObjectId) -> Result<()> {
