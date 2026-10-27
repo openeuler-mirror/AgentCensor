@@ -223,7 +223,8 @@ fn main() {
     let mut rows: Vec<Row> = Vec::new();
     let mut json_rows: Vec<serde_json_free::Row> = Vec::new();
 
-    let mut record = |name: &'static str, unit: &'static str, value: String, report: Option<Report>| {
+    let record = |rows: &mut Vec<Row>, json_rows: &mut Vec<serde_json_free::Row>,
+                      name: &'static str, unit: &'static str, value: String, report: Option<Report>| {
         if let Some(report) = report {
             json_rows.push(serde_json_free::Row {
                 name: name.to_string(),
@@ -252,8 +253,18 @@ fn main() {
 
     if run_seq_enabled {
         let (write_mibs, read_mibs) = run_seq(&arguments.target, arguments.seq_size_mib);
-        record("seq-write", "MB/s", format!("{write_mibs:.1}"), None);
-        record("seq-read", "MB/s", format!("{read_mibs:.1}"), None);
+        for (name, value) in [("seq-write", write_mibs), ("seq-read", read_mibs)] {
+            json_rows.push(serde_json_free::Row {
+                name: name.to_string(),
+                value: format!("{value:.1}"),
+                count: 0,
+                mean_ns: 0,
+                p50_ns: 0,
+                p99_ns: 0,
+            });
+        }
+        record(&mut rows, &mut json_rows, "seq-write", "MB/s", format!("{write_mibs:.1}"), None);
+        record(&mut rows, &mut json_rows, "seq-read", "MB/s", format!("{read_mibs:.1}"), None);
     }
     if run_rand_enabled {
         let (writes, reads) = run_rand(&arguments.target, arguments.rand_size_mib, arguments.json);
@@ -268,8 +279,8 @@ fn main() {
             let s = total_seconds(&read_report);
             if s > 0.0 { read_report.count as f64 / s } else { 0.0 }
         };
-        record("rand-write", "IOPS", format!("{write_iops:.0}"), Some(write_report));
-        record("rand-read", "IOPS", format!("{read_iops:.0}"), Some(read_report));
+        record(&mut rows, &mut json_rows, "rand-write", "IOPS", format!("{write_iops:.0}"), Some(write_report));
+        record(&mut rows, &mut json_rows, "rand-read", "IOPS", format!("{read_iops:.0}"), Some(read_report));
     }
     if run_meta_enabled {
         let (creates, stats, readdir, unlinks) = run_meta(&arguments.target, arguments.meta_count);
@@ -277,10 +288,10 @@ fn main() {
             let total_seconds = report.mean_ns as f64 * report.count as f64 / 1e9;
             if total_seconds > 0.0 { report.count as f64 / total_seconds } else { 0.0 }
         };
-        record("meta-create", "QPS", format!("{:.0}", qps(&creates.report())), Some(creates.report()));
-        record("meta-stat", "QPS", format!("{:.0}", qps(&stats.report())), Some(stats.report()));
-        record("meta-readdir", "QPS", format!("{:.0}", qps(&readdir.report())), Some(readdir.report()));
-        record("meta-unlink", "QPS", format!("{:.0}", qps(&unlinks.report())), Some(unlinks.report()));
+        record(&mut rows, &mut json_rows, "meta-create", "QPS", format!("{:.0}", qps(&creates.report())), Some(creates.report()));
+        record(&mut rows, &mut json_rows, "meta-stat", "QPS", format!("{:.0}", qps(&stats.report())), Some(stats.report()));
+        record(&mut rows, &mut json_rows, "meta-readdir", "QPS", format!("{:.0}", qps(&readdir.report())), Some(readdir.report()));
+        record(&mut rows, &mut json_rows, "meta-unlink", "QPS", format!("{:.0}", qps(&unlinks.report())), Some(unlinks.report()));
     }
 
     if arguments.json {
