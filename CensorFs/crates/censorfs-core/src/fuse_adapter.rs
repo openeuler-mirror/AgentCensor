@@ -40,6 +40,10 @@ pub struct FuseViewAdapter {
     path_to_inode: RwLock<HashMap<LogicalPath, u64>>,
     directories: Mutex<HashMap<u64, Arc<Vec<(u64, FileType, String)>>>>,
     next_directory: AtomicU64,
+    /// readdir snapshot cache keyed by inode, storing the engine's
+    /// directory_version at build time; entries are rebuilt when the version
+    /// moves so listings never go stale after create/unlink/rename.
+    snapshot_cache: Mutex<HashMap<u64, (u64, Arc<Vec<(u64, FileType, String)>>)>>,
 }
 
 impl FuseViewAdapter {
@@ -54,6 +58,7 @@ impl FuseViewAdapter {
             path_to_inode: RwLock::new(HashMap::from([(root, ROOT_INO)])),
             directories: Mutex::new(HashMap::new()),
             next_directory: AtomicU64::new(1),
+            snapshot_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -144,6 +149,30 @@ impl FuseViewAdapter {
             blksize: 4096,
             flags: 0,
         }
+    }
+
+    /// Version-checked readdir snapshot. For ticket views the engine's
+    /// directory_version invalidates on any name mutation; manifest-only
+    /// views are immutable and cache forever.
+    fn cached_snapshot(
+        &self,
+        inode: u64,
+    ) -> crate::Result<Arc<Vec<(u64, FileType, String)>>> {
+        let version = self
+            .engine
+            .view(self.view_id)
+            .map(|_| self.engine.directory_version(self.view_id))
+            .unwrap_or(0);
+        if let Some((cached_version, snapshot)) = self.snapshot_cache.lock().get(&inode) {
+            if *cached_version == version {
+                return Ok(Arc::clone(snapshot));
+            }
+        }
+        let snapshot = Arc::new(self.directory_snapshot(inode)?);
+        self.snapshot_cache
+            .lock()
+            .insert(inode, (version, Arc::clone(&snapshot)));
+        Ok(snapshot)
     }
 
     fn directory_snapshot(&self, inode: u64) -> crate::Result<Vec<(u64, FileType, String)>> {
@@ -376,7 +405,7 @@ impl Filesystem for FuseViewAdapter {
         mut reply: ReplyDirectory,
     ) {
         let result = if _fh == 0 {
-            self.directory_snapshot(ino).map(Arc::new)
+            self.cached_snapshot(ino)
         } else {
             self.directories
                 .lock()
@@ -400,10 +429,10 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn opendir(&self, _request: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
-        match self.directory_snapshot(ino) {
+        match self.cached_snapshot(ino) {
             Ok(snapshot) => {
                 let handle = self.next_directory.fetch_add(1, Ordering::SeqCst);
-                self.directories.lock().insert(handle, Arc::new(snapshot));
+                self.directories.lock().insert(handle, Arc::clone(&snapshot));
                 reply.opened(handle, 0);
             }
             Err(error) => reply.error(errno(&error)),

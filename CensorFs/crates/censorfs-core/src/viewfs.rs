@@ -168,6 +168,7 @@ pub struct TicketRuntime {
     handles: Mutex<HashMap<u64, OpenHandle>>,
     pending: Mutex<PendingState>,
     next_handle: AtomicU64,
+    directory_version: AtomicU64,
 }
 
 impl TicketRuntime {
@@ -195,6 +196,7 @@ impl TicketRuntime {
             handles: Mutex::new(HashMap::new()),
             pending: Mutex::new(PendingState::default()),
             next_handle: AtomicU64::new(1),
+            directory_version: AtomicU64::new(0),
         })
     }
 
@@ -206,6 +208,16 @@ impl TicketRuntime {
     }
     pub fn inflight_mutations(&self) -> u64 {
         self.inflight.load(Ordering::SeqCst)
+    }
+
+    /// Monotonic counter over name-changing mutations of this ticket; used
+    /// as the readdir snapshot cache generation in the FUSE adapter.
+    pub fn directory_version(&self) -> u64 {
+        self.directory_version.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_directory_version(&self) {
+        self.directory_version.fetch_add(1, Ordering::SeqCst);
     }
 
     fn open_handle(
@@ -794,6 +806,17 @@ impl ViewEngine {
         Self::lookup_in(&view, path).ok_or_else(|| CensorFsError::not_found("path", path))
     }
 
+    /// Snapshot-cache generation for the FUSE adapter: the ticket's
+    /// name-mutation counter, or 0 for immutable (manifest-only) views.
+    pub fn directory_version(&self, view_id: ViewId) -> u64 {
+        self.views
+            .read()
+            .get(&view_id)
+            .and_then(|view| view.ticket.as_ref())
+            .map(|ticket| ticket.directory_version())
+            .unwrap_or(0)
+    }
+
     pub fn read_file(&self, view_id: ViewId, path: &LogicalPath) -> Result<Vec<u8>> {
         let view = self.context(view_id)?;
         let entry =
@@ -1068,6 +1091,7 @@ impl ViewEngine {
             size,
         };
         ticket.overlay.write().insert(path.clone(), entry);
+        ticket.bump_directory_version();
         let buffer = Arc::new(RwLock::new(data.to_vec()));
         ticket.update_linked_buffers(&path, data);
         ticket.stage_create(path, buffer, mode & 0o777, atime_ns, storage_name)
@@ -1193,6 +1217,7 @@ impl ViewEngine {
             .overlay
             .write()
             .insert(path.clone(), OverlayEntry::Deleted);
+        ticket.bump_directory_version();
         ticket.mark_unlinked(&path);
         ticket.append_delta(DeltaOp::Delete, path, None, Some(OverlayEntry::Deleted))
     }
@@ -1223,6 +1248,7 @@ impl ViewEngine {
             .overlay
             .write()
             .insert(path.clone(), OverlayEntry::Deleted);
+        ticket.bump_directory_version();
         ticket.append_delta(DeltaOp::Rmdir, path, None, Some(OverlayEntry::Deleted))
     }
 
@@ -1374,6 +1400,7 @@ impl ViewEngine {
             for (path, entry) in &changes {
                 overlay.insert(path.clone(), entry.clone());
             }
+            ticket.bump_directory_version();
         }
         ticket.discard_pending(&target);
         ticket.move_pending(&source, &target);
@@ -1437,6 +1464,7 @@ impl ViewEngine {
             size,
         };
         ticket.overlay.write().insert(target.clone(), entry.clone());
+        ticket.bump_directory_version();
         ticket.append_delta(DeltaOp::Upsert, target, None, Some(entry))
     }
 
