@@ -17,8 +17,19 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ROOT_INO: u64 = 1;
-const ZERO_TTL: Duration = Duration::from_secs(0);
 const READ_TTL: Duration = Duration::from_secs(60);
+/// Optional attr/entry TTL for writable views (`CENSORFS_ATTR_TTL_MS`,
+/// default 0 = strict zero-TTL). Safe because a ticket view is single-mount,
+/// single-writer: within-view self-visibility is preserved by the kernel's
+/// own dentry/inode cache on its operations, and nothing is published before
+/// the freeze boundary, so cross-view visibility semantics are unchanged.
+fn writable_attr_ttl() -> Duration {
+    let millis = std::env::var("CENSORFS_ATTR_TTL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    Duration::from_millis(millis)
+}
 
 #[derive(Debug)]
 pub struct FuseViewAdapter {
@@ -48,7 +59,7 @@ impl FuseViewAdapter {
 
     fn ttl(&self) -> Duration {
         if self.writable {
-            ZERO_TTL
+            writable_attr_ttl()
         } else {
             READ_TTL
         }
@@ -395,7 +406,7 @@ impl Filesystem for FuseViewAdapter {
             self.engine.lookup(self.view_id, &path)
         });
         match result {
-            Ok(entry) => reply.entry(&ZERO_TTL, &self.attr(&entry), 0),
+            Ok(entry) => reply.entry(&self.ttl(), &self.attr(&entry), 0),
             Err(error) => reply.error(errno(&error)),
         }
     }
@@ -423,7 +434,7 @@ impl Filesystem for FuseViewAdapter {
         });
         match result {
             Ok((entry, handle)) => reply.created(
-                &ZERO_TTL,
+                &self.ttl(),
                 &self.attr(&entry),
                 0,
                 handle,
