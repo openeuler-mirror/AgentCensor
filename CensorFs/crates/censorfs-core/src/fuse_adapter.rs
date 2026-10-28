@@ -275,11 +275,10 @@ impl Filesystem for FuseViewAdapter {
             if offset < 0 {
                 return Err(CensorFsError::bad_request("negative read offset"));
             }
-            self.engine
-                .read_handle(self.view_id, _fh, &path, offset as u64, size)
+            self.engine.read_handle_guard(self.view_id, _fh, &path)
         });
         match result {
-            Ok(data) => reply.data(&data),
+            Ok(guard) => guard.with_slice(offset as u64, size, |slice| reply.data(slice)),
             Err(error) => reply.error(errno(&error)),
         }
     }

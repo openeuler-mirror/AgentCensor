@@ -81,6 +81,38 @@ impl Drop for MutationGuard<'_> {
     }
 }
 
+/// Borrowing view over a readable file's bytes for zero-copy replies.
+#[derive(Debug)]
+pub enum FileReadGuard {
+    /// Immutable content-addressed object (shared cache buffer).
+    Shared(Arc<Vec<u8>>),
+    /// Live handle buffer of a writable ticket view (locked on read).
+    Live(Arc<RwLock<Vec<u8>>>),
+}
+
+impl FileReadGuard {
+    /// Invoke `sink` with the requested byte range, clamped to the buffer.
+    pub fn with_slice<R>(&self, offset: u64, size: u32, sink: impl FnOnce(&[u8]) -> R) -> R {
+        match self {
+            Self::Shared(data) => {
+                let (start, end) = clamp_range(offset, size, data.len());
+                sink(&data[start..end])
+            }
+            Self::Live(data) => {
+                let buffer = data.read();
+                let (start, end) = clamp_range(offset, size, buffer.len());
+                sink(&buffer[start..end])
+            }
+        }
+    }
+}
+
+fn clamp_range(offset: u64, size: u32, len: usize) -> (usize, usize) {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX).min(len);
+    let end = start.saturating_add(size as usize).min(len);
+    (start, end)
+}
+
 #[derive(Debug)]
 struct OpenHandle {
     view_id: ViewId,
@@ -760,27 +792,46 @@ impl ViewEngine {
         offset: u64,
         size: u32,
     ) -> Result<Vec<u8>> {
+        let guard = self.read_handle_guard(view_id, handle, path)?;
+        let mut out = Vec::new();
+        guard.with_slice(offset, size, |slice| out.extend_from_slice(slice));
+        Ok(out)
+    }
+
+    /// Zero-copy read guard for the FUSE hot path: the reply borrows a slice
+    /// either from the immutable cached object or from the live handle buffer
+    /// under its lock, avoiding the intermediate `Vec` copy.
+    pub fn read_handle_guard(
+        &self,
+        view_id: ViewId,
+        handle: u64,
+        path: &LogicalPath,
+    ) -> Result<FileReadGuard> {
         if handle == 0 {
-            let data = self.read_file(view_id, path)?;
-            let start = usize::try_from(offset)
-                .unwrap_or(usize::MAX)
-                .min(data.len());
-            return Ok(data[start..start.saturating_add(size as usize).min(data.len())].to_vec());
+            let view = self.context(view_id)?;
+            let entry =
+                Self::lookup_in(&view, path).ok_or_else(|| CensorFsError::not_found("path", path))?;
+            if entry.kind != EntryKind::File {
+                return Err(CensorFsError::bad_request("path is not a regular file"));
+            }
+            return Ok(FileReadGuard::Shared(
+                self.store
+                    .read_object_shared(entry.object_id.unwrap(), entry.content_digest.unwrap())?,
+            ));
         }
         let view = self.context(view_id)?;
         let ticket = view
             .ticket
             .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
-        let handles = ticket.handles.lock();
-        let file = handles
-            .get(&handle)
-            .filter(|value| value.view_id == view_id)
-            .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(file.data.read().len());
-        let buffer = file.data.read();
-        Ok(buffer[start..start.saturating_add(size as usize).min(buffer.len())].to_vec())
+        let data = {
+            let handles = ticket.handles.lock();
+            handles
+                .get(&handle)
+                .filter(|value| value.view_id == view_id)
+                .map(|value| Arc::clone(&value.data))
+                .ok_or_else(|| CensorFsError::not_found("file handle", handle))?
+        };
+        Ok(FileReadGuard::Live(data))
     }
 
     pub fn write_handle(
