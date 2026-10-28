@@ -186,6 +186,31 @@ fn worker_threads() -> usize {
         })
 }
 
+/// Kernel write-back cache mode (`CENSORFS_FUSE_WRITEBACK=1`, default off).
+/// Buffered writes/reads then live in the kernel page cache — the same
+/// caching tier native ext4 enjoys — instead of per-request DIRECT_IO
+/// round-trips. Durability is unchanged: the freeze boundary remains the
+/// persistence point, but callers MUST issue `syncfs` (or fsync every open
+/// file) on the mount before freeze, otherwise dirty kernel pages have not
+/// reached the daemon yet. Crash semantics match the strict mode: data not
+/// frozen at crash time is lost, which is identical to losing the in-daemon
+/// pending table.
+fn writeback_cache() -> bool {
+    std::env::var("CENSORFS_FUSE_WRITEBACK")
+        .ok()
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+/// FUSE max_write in KiB (`CENSORFS_MAX_WRITE_KIB`); unset keeps the fuser
+/// default. Larger values amortize the per-request round-trip for big IO.
+fn max_write_bytes() -> Option<usize> {
+    std::env::var("CENSORFS_MAX_WRITE_KIB")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|kib| kib.saturating_mul(1024))
+        .filter(|bytes| *bytes > 0)
+}
+
 pub fn spawn_session(
     engine: Arc<ViewEngine>,
     view_id: ViewId,
@@ -227,6 +252,14 @@ impl Filesystem for FuseViewAdapter {
         // throttles async reads/writes to the default 16, capping
         // multi-threaded DIRECT_IO throughput.
         let _ = config.set_max_background(64);
+        if let Some(bytes) = max_write_bytes() {
+            let _ = config.set_max_write(bytes as u32);
+        }
+        if writeback_cache() && self.writable {
+            // Kernel write-back page cache for buffered IO (see
+            // `writeback_cache` for the freeze/syncfs constraint).
+            let _ = config.add_capabilities(fuser::consts::FUSE_WRITEBACK_CACHE);
+        }
         Ok(())
     }
 
@@ -263,7 +296,7 @@ impl Filesystem for FuseViewAdapter {
             Ok(value) => value,
             Err(error) => return reply.error(errno(&error)),
         };
-        let open_flags = if self.writable {
+        let open_flags = if self.writable && !writeback_cache() {
             fuser::consts::FOPEN_DIRECT_IO
         } else {
             fuser::consts::FOPEN_KEEP_CACHE
@@ -438,7 +471,11 @@ impl Filesystem for FuseViewAdapter {
                 &self.attr(&entry),
                 0,
                 handle,
-                fuser::consts::FOPEN_DIRECT_IO,
+                if self.writable && !writeback_cache() {
+                    fuser::consts::FOPEN_DIRECT_IO
+                } else {
+                    fuser::consts::FOPEN_KEEP_CACHE
+                },
             ),
             Err(error) => reply.error(errno(&error)),
         }
@@ -521,6 +558,20 @@ impl Filesystem for FuseViewAdapter {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(errno(&error)),
         }
+    }
+
+    /// close() in writeback-cache mode; the kernel sends FLUSH per open
+    /// description. Acknowledge so close succeeds (page writeback itself is
+    /// asynchronous; freeze safety relies on a prior `syncfs`).
+    fn flush(
+        &self,
+        _request: &Request<'_>,
+        _ino: u64,
+        _fh: u64,
+        _lock_owner: u64,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
     }
 
     fn setattr(
