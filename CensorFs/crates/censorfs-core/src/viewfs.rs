@@ -839,10 +839,13 @@ impl ViewEngine {
         }
         let mut prefix = directory.as_bytes().to_vec();
         prefix.push(b'/');
-        let Ok(lower) = LogicalPath::new(prefix.clone()) else {
-            return;
-        };
-        for (path, _) in entries.range(lower..) {
+        // Range starts at `directory` itself: all descendants sort directly
+        // after it in lexicographic order. The prefix is compared as raw
+        // bytes because `LogicalPath::new` rejects trailing slashes.
+        for (path, _) in entries.range(directory.clone()..) {
+            if path == directory {
+                continue;
+            }
             if !path.as_bytes().starts_with(&prefix) {
                 break;
             }
