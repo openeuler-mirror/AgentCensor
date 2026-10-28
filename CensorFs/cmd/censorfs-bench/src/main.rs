@@ -123,12 +123,16 @@ fn rand_file(target: &std::path::Path, thread: usize) -> std::path::PathBuf {
 }
 
 /// Deterministic, block-aligned random offsets. Op count scales down for
-/// larger blocks so total bytes transferred stay bounded:
-/// `iterations = min(16384, max(256, area / block * 4))`.
+/// larger blocks so both the op count stays statistically useful and the
+/// total bytes per thread stay bounded (32MiB) — matching across block
+/// sizes compares IOPS over an equal byte volume:
+/// `iterations = min(16384, max(256, area / block * 4), 32MiB / block)`.
 fn rand_offsets(size_mib: u64, block: usize) -> Vec<usize> {
     let area = (size_mib as usize).max(1) * 1024 * 1024;
     let blocks = (area / block.max(1)).max(1);
-    let iterations = 16_384usize.min((blocks * 4).max(256));
+    let iterations = 16_384usize
+        .min((blocks * 4).max(256))
+        .min((32 * 1024 * 1024 / block.max(1)).max(16));
     (0..iterations)
         .map(|index| ((random_seeded(index as u64) as usize) % blocks) * block)
         .collect()
