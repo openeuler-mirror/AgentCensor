@@ -805,35 +805,43 @@ impl ViewEngine {
         };
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.lock(vec![path.clone()]);
-        let (buffer, linked, mode, atime_ns) = {
-            let mut handles = ticket.handles.lock();
+        // Grab only the handle metadata under the global handles lock; the
+        // buffer write and the overlay/pending lookups below run without it
+        // so concurrent writes to other files do not serialize here.
+        let (buffer, file_path, linked, writable) = {
+            let handles = ticket.handles.lock();
             let file = handles
-                .get_mut(&handle)
+                .get(&handle)
                 .filter(|value| value.view_id == view_id)
                 .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
-            if !file.writable {
-                return Err(CensorFsError::new(
-                    ErrorCode::AccessDenied,
-                    "file handle is read-only",
-                ));
-            }
-            let start = usize::try_from(offset)
-                .map_err(|_| CensorFsError::bad_request("write offset is too large"))?;
-            let end = start
-                .checked_add(data.len())
-                .ok_or_else(|| CensorFsError::bad_request("write range overflows"))?;
-            {
-                let mut contents = file.data.write();
-                if contents.len() < end {
-                    contents.resize(end, 0);
-                }
-                contents[start..end].copy_from_slice(data);
-            }
-            let (mode, atime_ns) = Self::lookup_in(&view, &file.path)
-                .map(|entry| (entry.mode, entry.atime_ns))
-                .unwrap_or((0o644, now_ns()));
-            (Arc::clone(&file.data), file.linked, mode, atime_ns)
+            (
+                Arc::clone(&file.data),
+                file.path.clone(),
+                file.linked,
+                file.writable,
+            )
         };
+        if !writable {
+            return Err(CensorFsError::new(
+                ErrorCode::AccessDenied,
+                "file handle is read-only",
+            ));
+        }
+        let start = usize::try_from(offset)
+            .map_err(|_| CensorFsError::bad_request("write offset is too large"))?;
+        let end = start
+            .checked_add(data.len())
+            .ok_or_else(|| CensorFsError::bad_request("write range overflows"))?;
+        {
+            let mut contents = buffer.write();
+            if contents.len() < end {
+                contents.resize(end, 0);
+            }
+            contents[start..end].copy_from_slice(data);
+        }
+        let (mode, atime_ns) = Self::lookup_in(&view, &file_path)
+            .map(|entry| (entry.mode, entry.atime_ns))
+            .unwrap_or((0o644, now_ns()));
         if linked {
             // Write-back: stage in memory; the object is materialized at a
             // read-back, fsync, or the freeze boundary (`sync_private_state`).
@@ -860,24 +868,31 @@ impl ViewEngine {
             .map_err(|_| CensorFsError::bad_request("file size exceeds address space"))?;
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.lock(vec![path.clone()]);
-        let (buffer, linked, mode, atime_ns) = {
-            let mut handles = ticket.handles.lock();
+        // Same critical-section discipline as `write_handle`: only fetch the
+        // handle metadata under the global lock.
+        let (buffer, file_path, linked, writable) = {
+            let handles = ticket.handles.lock();
             let file = handles
-                .get_mut(&handle)
+                .get(&handle)
                 .filter(|value| value.view_id == view_id)
                 .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
-            if !file.writable {
-                return Err(CensorFsError::new(
-                    ErrorCode::AccessDenied,
-                    "file handle is read-only",
-                ));
-            }
-            file.data.write().resize(size, 0);
-            let (mode, atime_ns) = Self::lookup_in(&view, &file.path)
-                .map(|entry| (entry.mode, entry.atime_ns))
-                .unwrap_or((0o644, now_ns()));
-            (Arc::clone(&file.data), file.linked, mode, atime_ns)
+            (
+                Arc::clone(&file.data),
+                file.path.clone(),
+                file.linked,
+                file.writable,
+            )
         };
+        if !writable {
+            return Err(CensorFsError::new(
+                ErrorCode::AccessDenied,
+                "file handle is read-only",
+            ));
+        }
+        buffer.write().resize(size, 0);
+        let (mode, atime_ns) = Self::lookup_in(&view, &file_path)
+            .map(|entry| (entry.mode, entry.atime_ns))
+            .unwrap_or((0o644, now_ns()));
         if linked {
             ticket.stage_pending(path, buffer, mode, atime_ns)?;
         }
