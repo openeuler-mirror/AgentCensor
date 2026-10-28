@@ -92,6 +92,30 @@ struct OpenHandle {
     linked: bool,
 }
 
+/// A write staged in memory: the shared handle buffer plus the metadata to
+/// apply when the object is eventually materialized into the upper layer.
+#[derive(Debug)]
+struct PendingWrite {
+    data: Arc<RwLock<Vec<u8>>>,
+    mode: u32,
+    atime_ns: u64,
+    mtime_ns: u64,
+    size: usize,
+}
+
+/// In-memory write-back state for one ticket. Data becomes an upper-layer
+/// object only at a materialization point (read-back, fsync, or the freeze
+/// boundary) — the freeze boundary is the durability point of a ticket.
+#[derive(Debug, Default)]
+struct PendingState {
+    map: HashMap<LogicalPath, PendingWrite>,
+    bytes: usize,
+}
+
+/// Upper bound on buffered (not yet materialized) bytes per ticket; staging
+/// beyond this limit falls back to write-through for the current write.
+const PENDING_BYTES_LIMIT: usize = 256 * 1024 * 1024;
+
 #[derive(Debug)]
 pub struct TicketRuntime {
     pub meta: RwLock<TicketMeta>,
@@ -106,6 +130,7 @@ pub struct TicketRuntime {
     freeze_cv: Condvar,
     path_locks: Arc<PathLockTable>,
     handles: Mutex<HashMap<u64, OpenHandle>>,
+    pending: Mutex<PendingState>,
     next_handle: AtomicU64,
 }
 
@@ -132,6 +157,7 @@ impl TicketRuntime {
             freeze_cv: Condvar::new(),
             path_locks: Arc::new(PathLockTable::default()),
             handles: Mutex::new(HashMap::new()),
+            pending: Mutex::new(PendingState::default()),
             next_handle: AtomicU64::new(1),
         })
     }
@@ -252,6 +278,147 @@ impl TicketRuntime {
         }
     }
 
+    /// Stage a linked write in memory. The buffer is shared with every
+    /// linked handle of `path`, so later writes keep the staged data current.
+    fn stage_pending(
+        &self,
+        path: LogicalPath,
+        data: Arc<RwLock<Vec<u8>>>,
+        mode: u32,
+        atime_ns: u64,
+    ) -> Result<()> {
+        let size = data.read().len();
+        let write_through = {
+            let mut state = self.pending.lock();
+            if let Some(old) = state
+                .map
+                .insert(path.clone(), PendingWrite { data, mode, atime_ns, mtime_ns: now_ns(), size })
+            {
+                state.bytes -= old.size;
+            }
+            state.bytes += size;
+            state.bytes > PENDING_BYTES_LIMIT
+        };
+        if write_through {
+            // Safety valve: flush the staged entry instead of buffering
+            // without bound. It stays correct even if more writes follow —
+            // they restage with a newer buffer state.
+            if let Some(pending) = self.take_pending(&path) {
+                self.materialize_pending(&path, pending)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn take_pending(&self, path: &LogicalPath) -> Option<PendingWrite> {
+        let mut state = self.pending.lock();
+        state.map.remove(path).inspect(|p| state.bytes -= p.size)
+    }
+
+    fn discard_pending(&self, path: &LogicalPath) {
+        let mut state = self.pending.lock();
+        if let Some(p) = state.map.remove(path) {
+            state.bytes -= p.size;
+        }
+    }
+
+    /// Move staged writes when `source` is renamed to `target` (subtree-wide).
+    fn move_pending(&self, source: &LogicalPath, target: &LogicalPath) {
+        let mut state = self.pending.lock();
+        let keys: Vec<LogicalPath> = state
+            .map
+            .keys()
+            .filter(|p| *p == source || p.starts_with_dir(source))
+            .cloned()
+            .collect();
+        for old in keys {
+            if let Some(value) = state.map.remove(&old) {
+                let suffix = &old.as_bytes()[source.as_bytes().len()..];
+                let mut bytes = target.as_bytes().to_vec();
+                bytes.extend_from_slice(suffix);
+                if let Ok(new) = LogicalPath::new(bytes) {
+                    state.map.insert(new, value);
+                }
+            }
+        }
+    }
+
+    fn patch_pending(
+        &self,
+        path: &LogicalPath,
+        mode: Option<u32>,
+        atime_ns: Option<u64>,
+        mtime_ns: Option<u64>,
+    ) {
+        let mut state = self.pending.lock();
+        if let Some(pending) = state.map.get_mut(path) {
+            if let Some(mode) = mode {
+                pending.mode = mode;
+            }
+            if let Some(atime_ns) = atime_ns {
+                pending.atime_ns = atime_ns;
+            }
+            pending.mtime_ns = mtime_ns.unwrap_or_else(now_ns);
+        }
+    }
+
+    /// Turn a staged write into a real upper-layer object and record it in
+    /// the overlay plus the delta journal (single Upsert frame).
+    fn materialize_pending(&self, path: &LogicalPath, pending: PendingWrite) -> Result<()> {
+        let (storage_name, size, mode, atime_ns, mtime_ns) = {
+            let guard = pending.data.read();
+            let (storage_name, size) = self.upper.write_new(&guard)?;
+            (storage_name, size, pending.mode, pending.atime_ns, pending.mtime_ns)
+        };
+        let entry = OverlayEntry::File {
+            storage_name,
+            mode,
+            atime_ns,
+            mtime_ns,
+            size,
+        };
+        self.overlay.write().insert(path.clone(), entry.clone());
+        self.append_delta(DeltaOp::Upsert, path.clone(), None, Some(entry))
+    }
+
+    fn materialize_all_pending(&self) -> Result<()> {
+        let staged: Vec<(LogicalPath, PendingWrite)> = {
+            let mut state = self.pending.lock();
+            let staged: Vec<_> = state.map.drain().collect();
+            state.bytes = 0;
+            staged
+        };
+        for (path, pending) in staged {
+            self.materialize_pending(&path, pending)?;
+        }
+        Ok(())
+    }
+
+    fn has_pending(&self, path: &LogicalPath) -> bool {
+        self.pending.lock().map.contains_key(path)
+    }
+
+    /// Metadata override for a staged write: the shared buffer length and the
+    /// staged times/mode win over the last materialized overlay entry.
+    fn staged_file_meta(
+        ticket: &Option<Arc<TicketRuntime>>,
+        path: &LogicalPath,
+        mode: u32,
+        atime_ns: u64,
+        mtime_ns: u64,
+        size: u64,
+    ) -> (u32, u64, u64, u64) {
+        let Some(ticket) = ticket else {
+            return (mode, atime_ns, mtime_ns, size);
+        };
+        let state = ticket.pending.lock();
+        let Some(pending) = state.map.get(path) else {
+            return (mode, atime_ns, mtime_ns, size);
+        };
+        let len = pending.data.read().len() as u64;
+        (pending.mode, pending.atime_ns, pending.mtime_ns, len)
+    }
+
     fn mutation(&self) -> Result<MutationGuard<'_>> {
         let state = self.meta.read();
         if state.state != TicketState::Open {
@@ -285,6 +452,7 @@ impl TicketRuntime {
     }
 
     pub fn sync_private_state(&self) -> Result<()> {
+        self.materialize_all_pending()?;
         let overlay = self.overlay.read();
         self.upper
             .sync_names(overlay.values().filter_map(|entry| match entry {
@@ -498,17 +666,49 @@ impl ViewEngine {
                         mtime_ns,
                         size,
                         ..
-                    } => Some(ManifestEntry {
-                        path: path.clone(),
-                        kind: EntryKind::File,
-                        mode: *mode,
-                        size: *size,
-                        atime_ns: *atime_ns,
-                        mtime_ns: *mtime_ns,
-                        object_id: None,
-                        content_digest: None,
-                    }),
+                    } => {
+                        let (staged_mode, staged_atime, staged_mtime, staged_size) =
+                            TicketRuntime::staged_file_meta(&view.ticket, path, *mode, *atime_ns, *mtime_ns, *size);
+                        Some(ManifestEntry {
+                            path: path.clone(),
+                            kind: EntryKind::File,
+                            mode: staged_mode,
+                            size: staged_size,
+                            atime_ns: staged_atime,
+                            mtime_ns: staged_mtime,
+                            object_id: None,
+                            content_digest: None,
+                        })
+                    }
                 };
+            }
+        }
+        // A staged write on a file that only exists in the generation
+        // manifest must still report the staged size/metadata.
+        if let Some(ticket) = &view.ticket {
+            if ticket.has_pending(path) {
+                if let Some(entry) = view.manifest.entries.get(path) {
+                    if entry.kind == EntryKind::File {
+                        let (mode, atime_ns, mtime_ns, size) = TicketRuntime::staged_file_meta(
+                            &view.ticket,
+                            path,
+                            entry.mode,
+                            entry.atime_ns,
+                            entry.mtime_ns,
+                            entry.size,
+                        );
+                        return Some(ManifestEntry {
+                            path: path.clone(),
+                            kind: EntryKind::File,
+                            mode,
+                            size,
+                            atime_ns,
+                            mtime_ns,
+                            object_id: None,
+                            content_digest: None,
+                        });
+                    }
+                }
             }
         }
         view.manifest.entries.get(path).cloned()
@@ -527,6 +727,11 @@ impl ViewEngine {
             return Err(CensorFsError::bad_request("path is not a regular file"));
         }
         if let Some(ticket) = &view.ticket {
+            // A staged write is not yet an upper object; materialize it so
+            // the read observes the latest buffer state.
+            if let Some(pending) = ticket.take_pending(path) {
+                ticket.materialize_pending(path, pending)?;
+            }
             if let Some(OverlayEntry::File { storage_name, .. }) = ticket.overlay.read().get(path) {
                 return ticket.upper.read(storage_name);
             }
@@ -630,19 +835,9 @@ impl ViewEngine {
             (Arc::clone(&file.data), file.linked, mode, atime_ns)
         };
         if linked {
-            let (storage_name, size) = {
-                let snapshot = buffer.read();
-                Self::new_upper_file(ticket, &snapshot)?
-            };
-            let entry = OverlayEntry::File {
-                storage_name,
-                mode,
-                atime_ns,
-                mtime_ns: now_ns(),
-                size,
-            };
-            ticket.overlay.write().insert(path.clone(), entry.clone());
-            ticket.append_delta(DeltaOp::Upsert, path, None, Some(entry))?;
+            // Write-back: stage in memory; the object is materialized at a
+            // read-back, fsync, or the freeze boundary (`sync_private_state`).
+            ticket.stage_pending(path, buffer, mode, atime_ns)?;
         }
         Ok(data.len() as u32)
     }
@@ -684,19 +879,7 @@ impl ViewEngine {
             (Arc::clone(&file.data), file.linked, mode, atime_ns)
         };
         if linked {
-            let (storage_name, length) = {
-                let snapshot = buffer.read();
-                Self::new_upper_file(ticket, &snapshot)?
-            };
-            let entry = OverlayEntry::File {
-                storage_name,
-                mode,
-                atime_ns,
-                mtime_ns: now_ns(),
-                size: length,
-            };
-            ticket.overlay.write().insert(path.clone(), entry.clone());
-            ticket.append_delta(DeltaOp::Upsert, path, None, Some(entry))?;
+            ticket.stage_pending(path, buffer, mode, atime_ns)?;
         }
         Ok(())
     }
@@ -887,6 +1070,7 @@ impl ViewEngine {
         if existing.kind != EntryKind::File {
             return Err(CensorFsError::bad_request("unlink requires a regular file"));
         }
+        ticket.discard_pending(&path);
         ticket
             .overlay
             .write()
@@ -1073,6 +1257,8 @@ impl ViewEngine {
                 overlay.insert(path.clone(), entry.clone());
             }
         }
+        ticket.discard_pending(&target);
+        ticket.move_pending(&source, &target);
         ticket.mark_unlinked(&target);
         ticket.move_handles(&source, &target);
         ticket.append_delta(DeltaOp::Rename, source, Some(target), None)
@@ -1184,6 +1370,7 @@ impl ViewEngine {
                 }
             }
         };
+        ticket.patch_pending(&path, Some(mode & 0o777), None, None);
         ticket.overlay.write().insert(path.clone(), updated.clone());
         ticket.append_delta(DeltaOp::Metadata, path, None, Some(updated))
     }
@@ -1239,6 +1426,7 @@ impl ViewEngine {
                 }
             }
         };
+        ticket.patch_pending(&path, None, Some(atime_ns), Some(mtime_ns));
         ticket.overlay.write().insert(path.clone(), updated.clone());
         ticket.append_delta(DeltaOp::Metadata, path, None, Some(updated))
     }
