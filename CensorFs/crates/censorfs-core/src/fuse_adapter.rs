@@ -277,10 +277,13 @@ impl Filesystem for FuseViewAdapter {
         _request: &Request<'_>,
         config: &mut KernelConfig,
     ) -> std::result::Result<(), libc::c_int> {
-        // More in-flight background requests: without this the kernel
-        // throttles async reads/writes to the default 16, capping
-        // multi-threaded DIRECT_IO throughput.
-        let _ = config.set_max_background(64);
+        // More in-flight background requests: the kernel counts every async
+        // READ/WRITE (including writeback-cache flush pages) against this
+        // budget and throttles writers once it is exhausted. The default 16
+        // and even 64 cap writeback throughput; 1024 keeps the writeback
+        // pipeline full under the multi-thread dispatch loop.
+        let _ = config.set_max_background(1024);
+        let _ = config.set_congestion_threshold(768);
         if let Some(bytes) = max_write_bytes() {
             let _ = config.set_max_write(bytes as u32);
         }
@@ -486,9 +489,11 @@ impl Filesystem for FuseViewAdapter {
         let result = self.child(parent, name).and_then(|path| {
             self.engine
                 .create_file(self.view_id, path.clone(), &[], mode, true)?;
-            let handle = self.engine.open_file(
+            // Open without materializing the just-staged content: the handle
+            // shares the pending buffer, keeping CREATE memory-only.
+            let handle = self.engine.open_created(
                 self.view_id,
-                &path,
+                path.clone(),
                 flags & (libc::O_WRONLY | libc::O_RDWR) != 0,
             )?;
             let entry = self.engine.lookup(self.view_id, &path)?;

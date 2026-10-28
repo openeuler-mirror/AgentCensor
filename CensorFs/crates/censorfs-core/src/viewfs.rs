@@ -224,7 +224,7 @@ impl TicketRuntime {
         &self,
         view_id: ViewId,
         path: LogicalPath,
-        data: Vec<u8>,
+        data: Arc<RwLock<Vec<u8>>>,
         writable: bool,
     ) -> Result<u64> {
         let meta = self.meta.read();
@@ -242,7 +242,7 @@ impl TicketRuntime {
             .values()
             .find(|value| value.linked && value.path == path)
             .map(|value| Arc::clone(&value.data))
-            .unwrap_or_else(|| Arc::new(RwLock::new(data)));
+            .unwrap_or_else(|| data);
         handles.insert(
             handle,
             OpenHandle {
@@ -387,6 +387,14 @@ impl TicketRuntime {
         }
         state.bytes += size;
         Ok(())
+    }
+
+    /// Shared staged buffer for `path`, if one is pending. Peeking (not
+    /// taking) lets a handle open share the exact buffer that will be
+    /// materialized later, so a freshly created file can be opened without
+    /// forcing the deferred materialization.
+    fn staged_buffer(&self, path: &LogicalPath) -> Option<Arc<RwLock<Vec<u8>>>> {
+        self.pending.lock().map.get(path).map(|p| Arc::clone(&p.data))
     }
 
     fn take_pending(&self, path: &LogicalPath) -> Option<PendingWrite> {
@@ -845,7 +853,34 @@ impl ViewEngine {
         }
         let data = self.read_file(view_id, path)?;
         match view.ticket {
-            Some(ticket) => ticket.open_handle(view_id, path.clone(), data, writable),
+            Some(ticket) => ticket.open_handle(
+                view_id,
+                path.clone(),
+                Arc::new(RwLock::new(data)),
+                writable,
+            ),
+            None => Ok(0),
+        }
+    }
+
+    /// Open a file without materializing its staged content. For a freshly
+    /// created file the handle shares the pending buffer, so the FUSE CREATE
+    /// hot path stays memory-only; the deferred materialization point
+    /// (read-back / fsync / freeze) is unchanged. Falls back to a normal
+    /// read-through open when nothing is staged.
+    pub fn open_created(&self, view_id: ViewId, path: LogicalPath, writable: bool) -> Result<u64> {
+        let view = self.context(view_id)?;
+        if writable && !view.handle.can_write {
+            return Err(CensorFsError::new(ErrorCode::ReadOnly, "view is read-only"));
+        }
+        match view.ticket {
+            Some(ticket) => {
+                let data = match ticket.staged_buffer(&path) {
+                    Some(buffer) => buffer,
+                    None => Arc::new(RwLock::new(self.read_file(view_id, &path)?)),
+                };
+                ticket.open_handle(view_id, path, data, writable)
+            }
             None => Ok(0),
         }
     }
