@@ -47,6 +47,21 @@ impl UpperDirectory {
         ))
     }
 
+    /// Allocate an object name without touching the disk. Used by deferred
+    /// file creation: the overlay entry and later journal frame reference the
+    /// name, the content is written by [`Self::write_named`] at the
+    /// materialization point (read-back / fsync / freeze).
+    pub fn reserve_name(&self) -> String {
+        uuid::Uuid::new_v4().simple().to_string()
+    }
+
+    /// Write content to a name reserved by [`Self::reserve_name`].
+    pub fn write_named(&self, name: &str, data: &[u8]) -> Result<u64> {
+        let mut file = self.open_child(name, true)?;
+        file.write_all(data)?;
+        Ok(data.len() as u64)
+    }
+
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
         let mut file = self.open_child(name, false)?;
         let mut data = Vec::new();
