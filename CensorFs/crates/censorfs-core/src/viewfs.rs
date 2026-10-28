@@ -1022,13 +1022,15 @@ impl ViewEngine {
         }
         let mut prefix = directory.as_bytes().to_vec();
         prefix.push(b'/');
-        // Range starts at `directory` itself: all descendants sort directly
-        // after it in lexicographic order. The prefix is compared as raw
-        // bytes because `LogicalPath::new` rejects trailing slashes.
-        for (path, _) in entries.range(directory.clone()..) {
-            if path == directory {
-                continue;
-            }
+        // Range starts at `directory/` — NOT at `directory` itself. Sibling
+        // names that extend the prefix with a byte below '/' (e.g. directory
+        // `bench-meta`, sibling `bench-meta-t1`: '-' 0x2D < '/' 0x2F) sort
+        // between `directory` and `directory/...`, so starting at
+        // `directory` and breaking on the first non-prefixed key would stop
+        // before ever reaching the real children. From the `directory/` lower
+        // bound the whole descendant block is contiguous, so breaking on the
+        // first non-prefixed key is safe.
+        for (path, _) in entries.range(LogicalPath::subtree_prefix(directory)..) {
             if !path.as_bytes().starts_with(&prefix) {
                 break;
             }

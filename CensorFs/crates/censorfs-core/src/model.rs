@@ -39,6 +39,18 @@ impl LogicalPath {
     pub fn from_utf8(value: &str) -> Result<Self> {
         Self::new(value.as_bytes().to_vec())
     }
+    /// Internal-only range-bound helper: `directory` + '/' as raw bytes.
+    ///
+    /// The result violates the no-trailing-slash validation rule, so it must
+    /// never be stored in a map — it exists solely as a `BTreeMap` range lower
+    /// bound, where every true descendant of `directory` (`directory/...`)
+    /// sorts at or after it and every non-descendant sorts before or after the
+    /// whole descendant block.
+    pub(crate) fn subtree_prefix(directory: &Self) -> Self {
+        let mut bytes = directory.as_bytes().to_vec();
+        bytes.push(b'/');
+        Self(bytes)
+    }
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
