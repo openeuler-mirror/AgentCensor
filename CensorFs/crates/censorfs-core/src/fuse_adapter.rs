@@ -584,12 +584,16 @@ impl Filesystem for FuseViewAdapter {
     fn fsync(
         &self,
         _request: &Request<'_>,
-        _ino: u64,
+        ino: u64,
         _fh: u64,
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        match self.engine.fsync(self.view_id) {
+        // Scope the sync to this inode's file: fsyncing one fd must not
+        // materialize/fsync every other staged write of the ticket (the
+        // freeze boundary remains the whole-ticket durability point).
+        let result = self.path(ino).and_then(|path| self.engine.fsync(self.view_id, &path));
+        match result {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(errno(&error)),
         }

@@ -1600,3 +1600,206 @@ fn bg_flush_concurrent_writes_never_tear() {
         expected
     );
 }
+
+#[test]
+fn fsync_scopes_to_single_file() {
+    let (_root, fs, head) = initialize();
+    let (_tx, ticket) = begin_ticket(&fs, "main");
+    let view = ticket.view.view_id;
+    for name in ["scope-a.bin", "scope-b.bin"] {
+        fs.view_engine()
+            .create_file(view, path(name), b"", 0o644, true)
+            .unwrap();
+    }
+    let handle_a = fs
+        .view_engine()
+        .open_file(view, &path("scope-a.bin"), true)
+        .unwrap();
+    let handle_b = fs
+        .view_engine()
+        .open_file(view, &path("scope-b.bin"), true)
+        .unwrap();
+    let data_a = vec![0x11u8; 2 * MIB];
+    let data_b = vec![0x22u8; 2 * MIB];
+    fs.view_engine()
+        .write_handle(view, handle_a, 0, &data_a)
+        .unwrap();
+    fs.view_engine()
+        .write_handle(view, handle_b, 0, &data_b)
+        .unwrap();
+
+    // fsync of A materializes and fsyncs exactly A's object. Identify
+    // objects by content: the flusher may stream B concurrently, so a bare
+    // file count would race — A's fully-written object must exist, and the
+    // freeze/publish tail below proves B materializes exactly once too.
+    fs.view_engine()
+        .fsync(view, &path("scope-a.bin"))
+        .unwrap();
+    let upper = _root
+        .path()
+        .join(".censorfs")
+        .join("tickets")
+        .join(ticket.ticket.ticket_id.to_string())
+        .join("upper");
+    let objects: Vec<Vec<u8>> = fs::read_dir(&upper)
+        .unwrap()
+        .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(
+        objects
+            .iter()
+            .filter(|data| data.len() == 2 * MIB && data.iter().all(|&byte| byte == 0x11))
+            .count(),
+        1,
+        "fsync(a) must materialize A's full object exactly once"
+    );
+
+    // Both files remain byte-exact through freeze (B materializes there) and
+    // after publish.
+    fs.view_engine().release_file(view, handle_a).unwrap();
+    fs.view_engine().release_file(view, handle_b).unwrap();
+    let candidate = fs
+        .prepare_ticket(
+            RequestId::new(),
+            ticket.ticket.ticket_id,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .candidate
+        .candidate_id;
+    fs.publish(RequestId::new(), candidate, "fsync-scope", head)
+        .unwrap();
+    let published = fs.open_branch_view(&branch("main"), 1000, 1000).unwrap();
+    assert_eq!(
+        fs.view_engine()
+            .read_file(published.view_id, &path("scope-a.bin"))
+            .unwrap(),
+        data_a
+    );
+    assert_eq!(
+        fs.view_engine()
+            .read_file(published.view_id, &path("scope-b.bin"))
+            .unwrap(),
+        data_b
+    );
+}
+
+#[test]
+fn parallel_sync_names_multi_file_freeze() {
+    let (_root, fs, head) = initialize();
+    let (_tx, ticket) = begin_ticket(&fs, "main");
+    let view = ticket.view.view_id;
+    let mut expected = Vec::new();
+    for index in 0..8u8 {
+        let name = format!("multi-{index}.bin");
+        fs.view_engine()
+            .create_file(view, path(&name), b"", 0o644, true)
+            .unwrap();
+        let handle = fs
+            .view_engine()
+            .open_file(view, &path(&name), true)
+            .unwrap();
+        let data = vec![index; MIB];
+        fs.view_engine()
+            .write_handle(view, handle, 0, &data)
+            .unwrap();
+        fs.view_engine().release_file(view, handle).unwrap();
+        expected.push((name, data));
+    }
+    // Freeze runs the parallel sync_names sweep over all 8 objects.
+    let candidate = fs
+        .prepare_ticket(
+            RequestId::new(),
+            ticket.ticket.ticket_id,
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        .candidate
+        .candidate_id;
+    fs.publish(RequestId::new(), candidate, "sync-parallel", head)
+        .unwrap();
+    let published = fs.open_branch_view(&branch("main"), 1000, 1000).unwrap();
+    for (name, data) in &expected {
+        assert_eq!(
+            fs.view_engine()
+                .read_file(published.view_id, &path(name))
+                .unwrap(),
+            *data
+        );
+    }
+}
+
+#[test]
+fn concurrent_per_file_fsync_never_corrupts() {
+    let (_root, fs, head) = initialize();
+    let (_tx, ticket) = begin_ticket(&fs, "main");
+    let view_id = ticket.view.view_id;
+    let files: Vec<String> = (0..4).map(|index| format!("cf-{index}.bin")).collect();
+    for name in &files {
+        fs.view_engine()
+            .create_file(view_id, path(name), b"", 0o644, true)
+            .unwrap();
+    }
+    let handles: Vec<u64> = files
+        .iter()
+        .map(|name| {
+            fs.view_engine()
+                .open_file(view_id, &path(name), true)
+                .unwrap()
+        })
+        .collect();
+    let region = 256 * 1024;
+    // 4 workers: each owns one file, writes then per-file fsyncs while the
+    // background flusher streams concurrently.
+    let workers: Vec<_> = files
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(worker, name)| {
+            let fs = fs.clone();
+            let handle = handles[worker];
+            std::thread::spawn(move || {
+                let engine = fs.view_engine_arc();
+                let fill = vec![0x50 + worker as u8; region];
+                for step in 0..4u64 {
+                    engine
+                        .write_handle(view_id, handle, step * region as u64, &fill)
+                        .unwrap();
+                }
+                engine.fsync(view_id, &path(&name)).unwrap();
+                (name, fill)
+            })
+        })
+        .collect();
+    let results: Vec<(String, Vec<u8>)> = workers
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect();
+    for handle in handles {
+        fs.view_engine().release_file(view_id, handle).unwrap();
+    }
+    let candidate = fs
+        .prepare_ticket(
+            RequestId::new(),
+            ticket.ticket.ticket_id,
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        .candidate
+        .candidate_id;
+    fs.publish(RequestId::new(), candidate, "cf-fsync", head)
+        .unwrap();
+    let published = fs.open_branch_view(&branch("main"), 1000, 1000).unwrap();
+    for (name, data) in results {
+        let expected = std::iter::repeat(data)
+            .take(4)
+            .flatten()
+            .collect::<Vec<u8>>();
+        assert_eq!(
+            fs.view_engine()
+                .read_file(published.view_id, &path(&name))
+                .unwrap(),
+            expected
+        );
+    }
+}
