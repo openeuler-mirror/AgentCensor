@@ -224,6 +224,15 @@ fn worker_threads() -> usize {
 /// reached the daemon yet. Crash semantics match the strict mode: data not
 /// frozen at crash time is lost, which is identical to losing the in-daemon
 /// pending table.
+///
+/// In write-through mode (default) opens still keep the kernel cache
+/// (`FOPEN_KEEP_CACHE`): every write is delivered synchronously to the
+/// daemon (no syncfs requirement, the background flusher sees bytes
+/// immediately) while reads and freshly written pages stay cached, so the
+/// read side keeps the page-cache tier. Within a view every mutation flows
+/// through those same kernel pages, so cached data never diverges from the
+/// daemon's pending buffer; the exposure equals the write-back mode that
+/// shipped earlier.
 fn writeback_cache() -> bool {
     std::env::var("CENSORFS_FUSE_WRITEBACK")
         .ok()
@@ -328,11 +337,7 @@ impl Filesystem for FuseViewAdapter {
             Ok(value) => value,
             Err(error) => return reply.error(errno(&error)),
         };
-        let open_flags = if self.writable && !writeback_cache() {
-            fuser::consts::FOPEN_DIRECT_IO
-        } else {
-            fuser::consts::FOPEN_KEEP_CACHE
-        };
+        let open_flags = fuser::consts::FOPEN_KEEP_CACHE;
         reply.opened(handle, open_flags);
     }
 
@@ -505,11 +510,7 @@ impl Filesystem for FuseViewAdapter {
                 &self.attr(&entry),
                 0,
                 handle,
-                if self.writable && !writeback_cache() {
-                    fuser::consts::FOPEN_DIRECT_IO
-                } else {
-                    fuser::consts::FOPEN_KEEP_CACHE
-                },
+                fuser::consts::FOPEN_KEEP_CACHE,
             ),
             Err(error) => reply.error(errno(&error)),
         }
