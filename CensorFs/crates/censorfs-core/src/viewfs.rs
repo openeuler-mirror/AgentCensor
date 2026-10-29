@@ -835,11 +835,13 @@ impl TicketRuntime {
             .name("censorfs-flush".into())
             .spawn(move || {
                 while let Some(ticket) = weak.upgrade() {
-                    std::thread::sleep(ticket.bg_flush.unwrap_or_default());
-                    if ticket.flush_gate.load(Ordering::SeqCst) {
-                        continue;
+                    if !ticket.flush_cycle() {
+                        // No chunk advanced (nothing staged or already caught
+                        // up): idle until the next tick. While a backlog
+                        // exists the loop runs back-to-back so the disk
+                        // never idles between chunks.
+                        std::thread::sleep(ticket.bg_flush.unwrap_or_default());
                     }
-                    ticket.flush_cycle();
                     drop(ticket);
                 }
             })
@@ -848,11 +850,12 @@ impl TicketRuntime {
 
     /// One streaming pass: snapshot chunk tasks under the pending lock,
     /// execute the IO without any lock held, then commit the watermarks.
-    fn flush_cycle(self: &Arc<Self>) {
+    /// Returns whether any chunk advanced.
+    fn flush_cycle(self: &Arc<Self>) -> bool {
         let tasks: Vec<ChunkTask> = {
             let mut state = self.pending.lock();
             if state.map.is_empty() || self.flush_gate.load(Ordering::SeqCst) {
-                return;
+                return false;
             }
             let mut tasks = Vec::new();
             for (path, pending) in state.map.iter_mut() {
@@ -882,7 +885,7 @@ impl TicketRuntime {
             tasks
         };
         if tasks.is_empty() {
-            return;
+            return false;
         }
         let mut results = Vec::with_capacity(tasks.len());
         for task in tasks {
@@ -895,13 +898,45 @@ impl TicketRuntime {
             };
             results.push((task, outcome.is_ok()));
         }
-        // Per-cycle fsync: starts physical writes while the kernel is still
+        // Commit the watermarks before fsyncing: the cursor only asserts
+        // "bytes are in the object file" (page-cache coherent), never "bytes
+        // are durable" — crash safety never depends on the flusher, since a
+        // crash before the boundary discards the ticket. Committing early
+        // lets a concurrent per-file fsync's quiesce handshake proceed after
+        // at most one pwrite instead of waiting out a full fsync.
+        {
+            let mut state = self.pending.lock();
+            let mut advanced = false;
+            for (task, ok) in results.iter() {
+                let ok = *ok;
+                let Some(pending) = state
+                    .map
+                    .values_mut()
+                    .find(|pending| pending.storage_name.as_deref() == Some(task.storage_name.as_str()))
+                else {
+                    continue;
+                };
+                if let Some(flush) = pending.flush.as_mut() {
+                    if ok && !flush.quiesce && !flush.poisoned && flush.flushed_len == task.from && pending.size >= task.to {
+                        flush.flushed_len = task.to;
+                        advanced = true;
+                    } else if !ok {
+                        flush.poisoned = true;
+                    }
+                    flush.inflight = false;
+                }
+            }
+            self.flush_cv.notify_all();
+            if !advanced {
+                return false;
+            }
+        }
+        // Per-object fsync: starts physical writes while the kernel is still
         // delivering FUSE writeback pages (or while the write loop runs), so
         // disk time overlaps with data arrival instead of serializing behind
         // it at the fsync boundary. With 8MiB chunks the streaming rate
         // matches the disk (~100MB/s); the boundary's sync_names only pays
-        // the tail. A crash before the boundary discards the ticket, so the
-        // fsync is for overlap, not durability.
+        // the tail. The fsync is for overlap, not durability.
         let mut synced = Vec::new();
         for (task, ok) in &results {
             if *ok && !synced.contains(&task.storage_name) {
@@ -911,30 +946,7 @@ impl TicketRuntime {
         for name in synced {
             let _ = self.upper.sync_one(&name);
         }
-        let mut state = self.pending.lock();
-        for (task, ok) in results {
-            let Some(pending) = state
-                .map
-                .values_mut()
-                .find(|pending| pending.storage_name.as_deref() == Some(task.storage_name.as_str()))
-            else {
-                continue;
-            };
-            if let Some(flush) = pending.flush.as_mut() {
-                if ok
-                    && !flush.quiesce
-                    && !flush.poisoned
-                    && flush.flushed_len == task.from
-                    && pending.size >= task.to
-                {
-                    flush.flushed_len = task.to;
-                } else if !ok {
-                    flush.poisoned = true;
-                }
-                flush.inflight = false;
-            }
-        }
-        self.flush_cv.notify_all();
+        true
     }
 }
 
