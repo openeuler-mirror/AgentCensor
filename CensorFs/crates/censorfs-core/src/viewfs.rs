@@ -122,6 +122,9 @@ struct OpenHandle {
     data: Arc<RwLock<Vec<u8>>>,
     writable: bool,
     linked: bool,
+    /// False for a lazily-opened handle (`open_file`): the buffer is empty
+    /// until `ensure_loaded` fills it on first read/write access.
+    loaded: bool,
 }
 
 /// A write staged in memory: the shared handle buffer plus the metadata to
@@ -225,6 +228,7 @@ impl TicketRuntime {
         view_id: ViewId,
         path: LogicalPath,
         data: Arc<RwLock<Vec<u8>>>,
+        loaded: bool,
         writable: bool,
     ) -> Result<u64> {
         let meta = self.meta.read();
@@ -238,11 +242,11 @@ impl TicketRuntime {
         let mut handles = self.handles.lock();
         // Linked handles of the same path share one buffer, mirroring the
         // previous replace_linked_data propagation semantics.
-        let data = handles
+        let (data, loaded) = handles
             .values()
             .find(|value| value.linked && value.path == path)
-            .map(|value| Arc::clone(&value.data))
-            .unwrap_or_else(|| data);
+            .map(|value| (Arc::clone(&value.data), value.loaded || loaded))
+            .unwrap_or_else(|| (data, loaded));
         handles.insert(
             handle,
             OpenHandle {
@@ -251,6 +255,7 @@ impl TicketRuntime {
                 data,
                 writable,
                 linked: true,
+                loaded,
             },
         );
         drop(handles);
@@ -323,6 +328,8 @@ impl TicketRuntime {
             let mut buffer = handle.data.write();
             buffer.clear();
             buffer.extend_from_slice(data);
+            // The restaged content is authoritative — no lazy load needed.
+            handle.loaded = true;
         }
     }
 
@@ -851,16 +858,65 @@ impl ViewEngine {
         if writable && !view.handle.can_write {
             return Err(CensorFsError::new(ErrorCode::ReadOnly, "view is read-only"));
         }
-        let data = self.read_file(view_id, path)?;
         match view.ticket {
-            Some(ticket) => ticket.open_handle(
-                view_id,
-                path.clone(),
-                Arc::new(RwLock::new(data)),
-                writable,
-            ),
+            Some(ticket) => {
+                // Lazy open: the shared handle buffer is filled on first
+                // read/write access (`ensure_loaded`). Open cost stays
+                // memory-only, so open-and-fsync or open-and-read-from the
+                // kernel page cache never materializes staged content or
+                // reads the upper object back just to hold it in memory.
+                let data = Arc::new(RwLock::new(Vec::new()));
+                let handle = ticket.open_handle(view_id, path.clone(), data, false, writable)?;
+                if writable {
+                    self.ensure_loaded(view_id, path)?;
+                }
+                Ok(handle)
+            }
             None => Ok(0),
         }
+    }
+
+    /// Fill the shared handle buffer of a lazily-opened file on first access
+    /// (materializing staged content through the normal read path), then
+    /// mark every linked handle loaded. No-op for eager handles.
+    fn ensure_loaded(&self, view_id: ViewId, path: &LogicalPath) -> Result<()> {
+        let view = self.context(view_id)?;
+        let ticket = match view.ticket {
+            Some(ticket) => ticket,
+            None => return Ok(()),
+        };
+        let unloaded = {
+            let handles = ticket.handles.lock();
+            handles
+                .values()
+                .find(|handle| handle.linked && handle.path == *path)
+                .map(|handle| !handle.loaded)
+                .unwrap_or(false)
+        };
+        if !unloaded {
+            return Ok(());
+        }
+        // The staged buffer (if any) is the authoritative content; avoid
+        // materializing it to the upper layer just to fill the handle.
+        let content = match ticket.staged_buffer(path) {
+            Some(buffer) => buffer.read().clone(),
+            None => self.read_file(view_id, path)?,
+        };
+        let mut handles = ticket.handles.lock();
+        for handle in handles.values() {
+            if handle.linked && handle.path == *path {
+                let mut buffer = handle.data.write();
+                if buffer.is_empty() {
+                    *buffer = content.clone();
+                }
+            }
+        }
+        for handle in handles.values_mut() {
+            if handle.linked && handle.path == *path {
+                handle.loaded = true;
+            }
+        }
+        Ok(())
     }
 
     /// Open a file without materializing its staged content. For a freshly
@@ -875,11 +931,15 @@ impl ViewEngine {
         }
         match view.ticket {
             Some(ticket) => {
-                let data = match ticket.staged_buffer(&path) {
-                    Some(buffer) => buffer,
-                    None => Arc::new(RwLock::new(self.read_file(view_id, &path)?)),
+                let (data, loaded) = match ticket.staged_buffer(&path) {
+                    // The staged buffer is authoritative; no load is needed.
+                    Some(buffer) => (buffer, true),
+                    None => (
+                        Arc::new(RwLock::new(self.read_file(view_id, &path)?)),
+                        true,
+                    ),
                 };
-                ticket.open_handle(view_id, path, data, writable)
+                ticket.open_handle(view_id, path, data, loaded, writable)
             }
             None => Ok(0),
         }
@@ -932,6 +992,7 @@ impl ViewEngine {
                 .map(|value| Arc::clone(&value.data))
                 .ok_or_else(|| CensorFsError::not_found("file handle", handle))?
         };
+        self.ensure_loaded(view_id, path)?;
         Ok(FileReadGuard::Live(data))
     }
 
@@ -955,6 +1016,10 @@ impl ViewEngine {
                 .map(|value| value.path.clone())
                 .ok_or_else(|| CensorFsError::not_found("file handle", handle))?
         };
+        // A lazily-opened handle must observe the file's previous content
+        // before a write can extend or patch it; fill the shared buffer
+        // before taking the mutation/path locks (no lock re-entrance).
+        self.ensure_loaded(view_id, &path)?;
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.lock(vec![path.clone()]);
         // Grab only the handle metadata under the global handles lock; the
@@ -1018,6 +1083,9 @@ impl ViewEngine {
         };
         let size = usize::try_from(size)
             .map_err(|_| CensorFsError::bad_request("file size exceeds address space"))?;
+        // Shrinking/growing must observe previous content for lazily-opened
+        // handles; fill the shared buffer before the mutation/path locks.
+        self.ensure_loaded(view_id, &path)?;
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.lock(vec![path.clone()]);
         // Same critical-section discipline as `write_handle`: only fetch the
@@ -1247,6 +1315,9 @@ impl ViewEngine {
         if existing.kind != EntryKind::File {
             return Err(CensorFsError::bad_request("unlink requires a regular file"));
         }
+        // Preserve open→unlink→read-handle: an unloaded lazy handle must
+        // capture the content before the overlay entry is removed.
+        self.ensure_loaded(view_id, &path)?;
         ticket.discard_pending(&path);
         ticket
             .overlay
@@ -1383,6 +1454,14 @@ impl ViewEngine {
             .filter(|(p, _)| *p == &source || p.starts_with_dir(&source))
             .map(|(p, e)| (p.clone(), e.clone()))
             .collect();
+        // Lazy handles opened on the source paths must be loaded before the
+        // paths move, or a first read after the rename would resolve the
+        // (now stale) path and lose the content.
+        for (old, entry) in &selected {
+            if entry.kind == EntryKind::File {
+                self.ensure_loaded(view_id, old)?;
+            }
+        }
         let source_prefix = source.as_bytes().to_vec();
         let mut changes = Vec::new();
         for (old, entry) in selected {
