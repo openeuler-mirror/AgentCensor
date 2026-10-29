@@ -409,10 +409,19 @@ impl TicketRuntime {
                     // Keep the background flusher's streaming progress across
                     // a restage; a write that lands below the watermark (or a
                     // full-buffer rewrite such as truncate) invalidates it.
-                    // A transient quiesce (rename/unlink race) resumes.
+                    // A transient quiesce (rename/unlink race) resumes. A
+                    // chunk still in flight may have already snapshotted the
+                    // older buffer while its watermark commits after this
+                    // restage — the committed range cannot be trusted to
+                    // match this buffer state, so poison conservatively and
+                    // let the synchronous path rewrite the object in full.
                     let mut flush = old.flush.clone().unwrap_or_default();
-                    if dirty_from < flush.flushed_len {
+                    if flush.inflight || dirty_from < flush.flushed_len {
                         flush.poisoned = true;
+                    } else {
+                        // No chunk in flight: a clean append above the
+                        // watermark resumes streaming.
+                        flush.poisoned = false;
                     }
                     flush.quiesce = false;
                     (old.storage_name.clone(), Some(flush))
