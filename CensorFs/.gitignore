@@ -6,3 +6,5 @@
 node_modules/
 *.tgz
 *.tgz.sha256
+__pycache__/
+*.pyc
