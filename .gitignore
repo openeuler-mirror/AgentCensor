@@ -36,11 +36,6 @@ __pycache__/
 *.pyo
 .pytest_cache/
 
-# 本地实验/中间产物（不进入版本库）
 tmp-test/
-
-# 本地基准测试报告、原始数据与压测脚本（仅用于本地评估，不随仓库分发）
 CensorFs/docs/bench/
-
-# 本地规划与过程文档
 .trae/
