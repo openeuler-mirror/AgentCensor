@@ -74,8 +74,10 @@ pub const FUSE_KERNEL_MINOR_VERSION: u32 = 28;
 pub const FUSE_KERNEL_MINOR_VERSION: u32 = 29;
 #[cfg(all(feature = "abi-7-30", not(feature = "abi-7-31")))]
 pub const FUSE_KERNEL_MINOR_VERSION: u32 = 30;
-#[cfg(feature = "abi-7-31")]
+#[cfg(all(feature = "abi-7-31", not(feature = "abi-7-42")))]
 pub const FUSE_KERNEL_MINOR_VERSION: u32 = 31;
+#[cfg(feature = "abi-7-42")]
+pub const FUSE_KERNEL_MINOR_VERSION: u32 = 42;
 
 pub const FUSE_ROOT_ID: u64 = 1;
 
@@ -233,6 +235,26 @@ pub mod consts {
     pub const FUSE_NO_OPENDIR_SUPPORT: u32 = 1 << 24; // kernel supports zero-message opendir
     #[cfg(feature = "abi-7-30")]
     pub const FUSE_EXPLICIT_INVAL_DATA: u32 = 1 << 25; // only invalidate cached pages on explicit request
+
+    // Init request/reply flags (ABI 7.42)
+    #[cfg(feature = "abi-7-42")]
+    pub const FUSE_INIT_EXT: u32 = 1 << 30; // init_out.flags2 is valid
+    /// Set in `fuse_init_in.flags2` by the kernel and in `fuse_init_out.flags2` by us when
+    /// the FUSE connection is driven over io_uring instead of read/write on `/dev/fuse`.
+    #[cfg(feature = "abi-7-42")]
+    pub const FUSE_OVER_IO_URING: u64 = 1 << 41;
+
+    // FUSE-over-io_uring layout
+    #[cfg(feature = "abi-7-42")]
+    pub const FUSE_URING_IN_OUT_HEADER_SZ: usize = 128;
+    #[cfg(feature = "abi-7-42")]
+    pub const FUSE_URING_OP_IN_OUT_SZ: usize = 128;
+    #[cfg(feature = "abi-7-42")]
+    pub const FUSE_IO_URING_CMD_INVALID: u32 = 0;
+    #[cfg(feature = "abi-7-42")]
+    pub const FUSE_IO_URING_CMD_REGISTER: u32 = 1;
+    #[cfg(feature = "abi-7-42")]
+    pub const FUSE_IO_URING_CMD_COMMIT_AND_FETCH: u32 = 2;
 
     #[cfg(target_os = "macos")]
     pub const FUSE_ALLOCATE: u32 = 1 << 27;
@@ -867,6 +889,22 @@ pub struct fuse_init_in {
     pub flags: u32,
 }
 
+/// Extended INIT request sent by the kernel when `FUSE_INIT_EXT` is set in
+/// [`fuse_init_in::flags`]. The first four fields are identical to [`fuse_init_in`];
+/// the iterator in [`super::request`] consumes them separately and only reads `flags2`.
+#[cfg(feature = "abi-7-42")]
+#[repr(C)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+pub struct fuse_init_in_ext {
+    pub major: u32,
+    pub minor: u32,
+    pub max_readahead: u32,
+    pub flags: u32,
+    pub flags2: u32,
+    pub unused: [u32; 11],
+}
+
+#[cfg(not(feature = "abi-7-42"))]
 #[repr(C)]
 #[derive(Debug, IntoBytes, KnownLayout, Immutable)]
 pub struct fuse_init_out {
@@ -891,6 +929,65 @@ pub struct fuse_init_out {
     pub unused2: u16,
     #[cfg(feature = "abi-7-28")]
     pub reserved: [u32; 8],
+}
+
+/// ABI 7.42 INIT reply. The trailing reserved area shrinks to 6 words because
+/// `map_alignment`, `flags2` and `max_stack_depth` were carved out of it.
+#[cfg(feature = "abi-7-42")]
+#[repr(C)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+pub struct fuse_init_out {
+    pub major: u32,
+    pub minor: u32,
+    pub max_readahead: u32,
+    pub flags: u32,
+    pub max_background: u16,
+    pub congestion_threshold: u16,
+    pub max_write: u32,
+    pub time_gran: u32,
+    pub max_pages: u16,
+    pub map_alignment: u16,
+    pub flags2: u32,
+    pub max_stack_depth: u32,
+    pub unused: [u32; 6],
+}
+
+/// Command-specific metadata appended to `fuse_uring_req_header`. The kernel writes
+/// `commit_id` (the request `unique`) and `payload_sz` before handing the entry to us;
+/// we must preserve them when committing the entry back.
+#[cfg(feature = "abi-7-42")]
+#[repr(C)]
+#[derive(Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct fuse_uring_ent_in_out {
+    pub flags: u64,
+    pub commit_id: u64,
+    pub payload_sz: u32,
+    pub padding: u32,
+    pub reserved: u64,
+}
+
+/// Per-entry header for FUSE-over-io_uring. 128 bytes of in/out header, 128 bytes of
+/// `op_in`, and the command metadata. Must stay at 288 bytes: the kernel rejects
+/// REGISTER unless the first iovec is at least this long.
+#[cfg(feature = "abi-7-42")]
+#[repr(C)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+pub struct fuse_uring_req_header {
+    pub in_out: [u8; consts::FUSE_URING_IN_OUT_HEADER_SZ],
+    pub op_in: [u8; consts::FUSE_URING_OP_IN_OUT_SZ],
+    pub ring_ent_in_out: fuse_uring_ent_in_out,
+}
+
+/// Payload of a `FUSE_IO_URING_CMD_REGISTER` / `FUSE_IO_URING_CMD_COMMIT_AND_FETCH`
+/// command, placed in the command area of an `IORING_OP_URING_CMD` SQE.
+#[cfg(feature = "abi-7-42")]
+#[repr(C)]
+#[derive(Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct fuse_uring_cmd_req {
+    pub flags: u64,
+    pub commit_id: u64,
+    pub qid: u16,
+    pub padding: [u8; 6],
 }
 
 #[cfg(feature = "abi-7-12")]
@@ -1139,3 +1236,23 @@ pub struct fuse_copy_file_range_in {
     pub len: u64,
     pub flags: u64,
 }
+// Layout invariants are compile-time checked because the kernel validates these sizes
+// (REGISTER rejects a first iovec shorter than `fuse_uring_req_header`).
+#[cfg(feature = "abi-7-42")]
+const _: () = {
+    assert!(core::mem::size_of::<fuse_init_in_ext>() == 64);
+    assert!(core::mem::size_of::<fuse_init_out>() == 64);
+    assert!(core::mem::offset_of!(fuse_init_out, flags) == 12);
+    assert!(core::mem::offset_of!(fuse_init_out, max_pages) == 28);
+    assert!(core::mem::offset_of!(fuse_init_out, flags2) == 32);
+    assert!(core::mem::offset_of!(fuse_init_out, max_stack_depth) == 36);
+
+    assert!(core::mem::size_of::<fuse_uring_ent_in_out>() == 32);
+    assert!(core::mem::offset_of!(fuse_uring_ent_in_out, commit_id) == 8);
+    assert!(core::mem::offset_of!(fuse_uring_ent_in_out, payload_sz) == 16);
+    assert!(core::mem::size_of::<fuse_uring_req_header>() == 288);
+    assert!(core::mem::offset_of!(fuse_uring_req_header, in_out) == 0);
+    assert!(core::mem::offset_of!(fuse_uring_req_header, op_in) == 128);
+    assert!(core::mem::offset_of!(fuse_uring_req_header, ring_ent_in_out) == 256);
+    assert!(core::mem::size_of::<fuse_uring_cmd_req>() == 24);
+};

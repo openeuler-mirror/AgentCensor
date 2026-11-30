@@ -54,6 +54,8 @@ mod notify;
 mod reply;
 mod request;
 mod session;
+#[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+mod uring;
 
 /// We generally support async reads
 #[cfg(all(not(target_os = "macos"), not(feature = "abi-7-10")))]
@@ -68,19 +70,35 @@ const INIT_FLAGS: u32 = FUSE_ASYNC_READ | FUSE_BIG_WRITES;
 const INIT_FLAGS: u32 = FUSE_ASYNC_READ | FUSE_CASE_INSENSITIVE | FUSE_VOL_RENAME | FUSE_XTIMES;
 // TODO: Add FUSE_EXPORT_SUPPORT and FUSE_BIG_WRITES (requires ABI 7.10)
 
-const fn default_init_flags(#[allow(unused_variables)] capabilities: u32) -> u32 {
+const fn default_init_flags(#[allow(unused_variables)] capabilities: u64) -> u64 {
     #[cfg(not(feature = "abi-7-28"))]
     {
-        INIT_FLAGS
+        INIT_FLAGS as u64
     }
 
     #[cfg(feature = "abi-7-28")]
     {
-        let mut flags = INIT_FLAGS;
-        if capabilities & FUSE_MAX_PAGES != 0 {
-            flags |= FUSE_MAX_PAGES;
+        let mut flags = INIT_FLAGS as u64;
+        if capabilities & FUSE_MAX_PAGES as u64 != 0 {
+            flags |= FUSE_MAX_PAGES as u64;
         }
         flags
+    }
+}
+
+/// Bytes of payload each FUSE-over-io_uring entry reserves.
+///
+/// The kernel requires every entry to hold at least `max_write`, so when the
+/// ring transport is used `max_write` has to be capped to this value. Returns 0
+/// when the platform or ABI cannot use io_uring.
+pub fn io_uring_payload_size() -> usize {
+    #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+    {
+        uring::payload_bytes_from_env()
+    }
+    #[cfg(not(all(feature = "abi-7-42", target_os = "linux")))]
+    {
+        0
     }
 }
 
@@ -143,8 +161,8 @@ pub struct FileAttr {
 /// Configuration of the fuse kernel module connection
 #[derive(Debug)]
 pub struct KernelConfig {
-    capabilities: u32,
-    requested: u32,
+    capabilities: u64,
+    requested: u64,
     max_readahead: u32,
     max_max_readahead: u32,
     #[cfg(feature = "abi-7-13")]
@@ -157,7 +175,7 @@ pub struct KernelConfig {
 }
 
 impl KernelConfig {
-    fn new(capabilities: u32, max_readahead: u32) -> Self {
+    fn new(capabilities: u64, max_readahead: u32) -> Self {
         Self {
             capabilities,
             requested: default_init_flags(capabilities),
@@ -233,10 +251,13 @@ impl KernelConfig {
 
     /// Add a set of capabilities.
     ///
+    /// Capabilities are a 64 bit mask: bits 0..32 come from `fuse_init_in.flags`,
+    /// bits 32..64 from `fuse_init_in.flags2` (ABI 7.42 `FUSE_INIT_EXT`).
+    ///
     /// On success returns Ok, else return bits of capabilities not supported when capabilities you provided are not all supported by kernel.
-    pub fn add_capabilities(&mut self, capabilities_to_add: u32) -> Result<(), u32> {
+    pub fn add_capabilities(&mut self, capabilities_to_add: u64) -> Result<(), u64> {
         if capabilities_to_add & self.capabilities != capabilities_to_add {
-            return Err(capabilities_to_add - (capabilities_to_add & self.capabilities));
+            return Err(capabilities_to_add & !self.capabilities);
         }
         self.requested |= capabilities_to_add;
         Ok(())
