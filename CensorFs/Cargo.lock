@@ -126,6 +126,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "censorfs-bench"
+version = "0.1.0"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "censorfs-core"
 version = "0.1.0"
 dependencies = [
