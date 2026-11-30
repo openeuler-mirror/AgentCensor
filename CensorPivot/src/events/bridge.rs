@@ -1,7 +1,6 @@
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -12,6 +11,7 @@ use agentcensor_events::{
 };
 
 use super::EventRegistry;
+use crate::server::bind_published;
 
 pub struct EventBridge {
     socket_path: PathBuf,
@@ -25,8 +25,9 @@ impl EventBridge {
         registry: Arc<EventRegistry>,
     ) -> io::Result<Self> {
         prepare_socket(guard_socket)?;
-        let listener = UnixListener::bind(guard_socket)?;
-        fs::set_permissions(guard_socket, fs::Permissions::from_mode(guard_socket_mode))?;
+        // Bind inside a private staging directory and publish atomically so
+        // the socket never exists world-accessible under a permissive umask.
+        let listener = bind_published(guard_socket, guard_socket_mode).map_err(io::Error::other)?;
         let sink = Arc::new(ScopeSink::new(scope_socket));
         thread::Builder::new()
             .name("censorpivot-guard-events".into())
