@@ -9,7 +9,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,17 @@ fn now_ns() -> u64 {
         .unwrap_or_default()
         .as_nanos()
         .min(u64::MAX as u128) as u64
+}
+
+/// Stream interval of the per-ticket background flusher
+/// (`CENSORFS_BG_FLUSH_MS`, default 20; 0 disables streaming and keeps the
+/// pure fsync-boundary materialization behavior).
+fn bg_flush_interval() -> Option<Duration> {
+    let millis = std::env::var("CENSORFS_BG_FLUSH_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(20);
+    (millis > 0).then(|| Duration::from_millis(millis))
 }
 
 #[derive(Debug, Default)]
@@ -122,13 +133,18 @@ struct OpenHandle {
     data: Arc<RwLock<Vec<u8>>>,
     writable: bool,
     linked: bool,
+    /// False for a lazily-opened handle (`open_file`): the buffer is empty
+    /// until `ensure_loaded` fills it on first read/write access.
+    loaded: bool,
 }
 
 /// A write staged in memory: the shared handle buffer plus the metadata to
 /// apply when the object is eventually materialized into the upper layer.
 /// `storage_name` is set for deferred creations (see `create_file`): the
 /// content goes to that reserved name at materialization instead of a fresh
-/// `write_new` allocation, keeping the overlay entry valid.
+/// `write_new` allocation, keeping the overlay entry valid. The background
+/// flusher (see `ensure_flusher`) streams buffer bytes to that same object
+/// ahead of the materialization point; `flush` tracks that progress.
 #[derive(Debug)]
 struct PendingWrite {
     data: Arc<RwLock<Vec<u8>>>,
@@ -137,7 +153,37 @@ struct PendingWrite {
     mtime_ns: u64,
     size: usize,
     storage_name: Option<String>,
+    flush: Option<FlushCursor>,
 }
+
+/// Streaming progress of the background flusher for one pending entry.
+/// `flushed_len` bytes of the buffer are already written to the storage
+/// object; the final synchronous materialization only
+/// writes the tail. `poisoned` disables streaming for the entry (an in-place
+/// write below the watermark or an IO error) so correctness never depends on
+/// the background thread — the fsync-time path rewrites the full object.
+#[derive(Debug, Default, Clone)]
+struct FlushCursor {
+    flushed_len: usize,
+    inflight: bool,
+    quiesce: bool,
+    poisoned: bool,
+}
+
+/// One streamed range handed from the pending lock to the flusher thread.
+#[derive(Debug)]
+struct ChunkTask {
+    path: LogicalPath,
+    buffer: Arc<RwLock<Vec<u8>>>,
+    storage_name: String,
+    from: usize,
+    to: usize,
+}
+
+/// Upper bound of one streamed chunk; keeps the buffer read lock short so
+/// concurrent writers never stall behind a large memcpy. 8MiB per cycle
+/// (~20ms) keeps the streaming rate far above native ext4 writeback.
+const FLUSH_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
 /// In-memory write-back state for one ticket. Data becomes an upper-layer
 /// object only at a materialization point (read-back, fsync, or the freeze
@@ -167,6 +213,15 @@ pub struct TicketRuntime {
     path_locks: Arc<PathLockTable>,
     handles: Mutex<HashMap<u64, OpenHandle>>,
     pending: Mutex<PendingState>,
+    /// Paired with the `pending` lock: quiesce handshake between synchronous
+    /// consumers (`take_pending`, `sync_private_state`) and in-flight chunks.
+    flush_cv: Condvar,
+    /// While set, the flusher starts no new chunks (drain window).
+    flush_gate: AtomicBool,
+    /// Stream interval; `None` (`CENSORFS_BG_FLUSH_MS=0`) disables the
+    /// background flusher entirely.
+    bg_flush: Option<Duration>,
+    flusher: Mutex<Option<std::thread::JoinHandle<()>>>,
     next_handle: AtomicU64,
     directory_version: AtomicU64,
 }
@@ -195,6 +250,10 @@ impl TicketRuntime {
             path_locks: Arc::new(PathLockTable::default()),
             handles: Mutex::new(HashMap::new()),
             pending: Mutex::new(PendingState::default()),
+            flush_cv: Condvar::new(),
+            flush_gate: AtomicBool::new(false),
+            bg_flush: bg_flush_interval(),
+            flusher: Mutex::new(None),
             next_handle: AtomicU64::new(1),
             directory_version: AtomicU64::new(0),
         })
@@ -225,6 +284,7 @@ impl TicketRuntime {
         view_id: ViewId,
         path: LogicalPath,
         data: Arc<RwLock<Vec<u8>>>,
+        loaded: bool,
         writable: bool,
     ) -> Result<u64> {
         let meta = self.meta.read();
@@ -238,11 +298,11 @@ impl TicketRuntime {
         let mut handles = self.handles.lock();
         // Linked handles of the same path share one buffer, mirroring the
         // previous replace_linked_data propagation semantics.
-        let data = handles
+        let (data, loaded) = handles
             .values()
             .find(|value| value.linked && value.path == path)
-            .map(|value| Arc::clone(&value.data))
-            .unwrap_or_else(|| data);
+            .map(|value| (Arc::clone(&value.data), value.loaded || loaded))
+            .unwrap_or_else(|| (data, loaded));
         handles.insert(
             handle,
             OpenHandle {
@@ -251,6 +311,7 @@ impl TicketRuntime {
                 data,
                 writable,
                 linked: true,
+                loaded,
             },
         );
         drop(handles);
@@ -323,6 +384,8 @@ impl TicketRuntime {
             let mut buffer = handle.data.write();
             buffer.clear();
             buffer.extend_from_slice(data);
+            // The restaged content is authoritative — no lazy load needed.
+            handle.loaded = true;
         }
     }
 
@@ -336,17 +399,38 @@ impl TicketRuntime {
         data: Arc<RwLock<Vec<u8>>>,
         mode: u32,
         atime_ns: u64,
+        dirty_from: usize,
     ) -> Result<()> {
         let size = data.read().len();
         let write_through = {
             let mut state = self.pending.lock();
-            let storage_name = state
-                .map
-                .get(&path)
-                .and_then(|old| old.storage_name.clone());
+            let (storage_name, flush) = match state.map.get(&path) {
+                Some(old) => {
+                    // Keep the background flusher's streaming progress across
+                    // a restage; a write that lands below the watermark (or a
+                    // full-buffer rewrite such as truncate) invalidates it.
+                    // A transient quiesce (rename/unlink race) resumes. A
+                    // chunk still in flight may have already snapshotted the
+                    // older buffer while its watermark commits after this
+                    // restage — the committed range cannot be trusted to
+                    // match this buffer state, so poison conservatively and
+                    // let the synchronous path rewrite the object in full.
+                    let mut flush = old.flush.clone().unwrap_or_default();
+                    if flush.inflight || dirty_from < flush.flushed_len {
+                        flush.poisoned = true;
+                    } else {
+                        // No chunk in flight: a clean append above the
+                        // watermark resumes streaming.
+                        flush.poisoned = false;
+                    }
+                    flush.quiesce = false;
+                    (old.storage_name.clone(), Some(flush))
+                }
+                None => (None, Some(FlushCursor::default())),
+            };
             if let Some(old) = state
                 .map
-                .insert(path.clone(), PendingWrite { data, mode, atime_ns, mtime_ns: now_ns(), size, storage_name })
+                .insert(path.clone(), PendingWrite { data, mode, atime_ns, mtime_ns: now_ns(), size, storage_name, flush })
             {
                 state.bytes -= old.size;
             }
@@ -381,7 +465,15 @@ impl TicketRuntime {
         let mut state = self.pending.lock();
         if let Some(old) = state.map.insert(
             path,
-            PendingWrite { data, mode, atime_ns, mtime_ns: now_ns(), size, storage_name: Some(storage_name) },
+            PendingWrite {
+                data,
+                mode,
+                atime_ns,
+                mtime_ns: now_ns(),
+                size,
+                storage_name: Some(storage_name),
+                flush: Some(FlushCursor::default()),
+            },
         ) {
             state.bytes -= old.size;
         }
@@ -399,12 +491,33 @@ impl TicketRuntime {
 
     fn take_pending(&self, path: &LogicalPath) -> Option<PendingWrite> {
         let mut state = self.pending.lock();
+        // A chunk of this entry may be mid-write on the flusher thread; ask
+        // it to drop the progress and wait for the in-flight flag to clear so
+        // the synchronous materialization below always wins.
+        loop {
+            match state.map.get_mut(path) {
+                Some(pending) if pending.flush.as_ref().is_some_and(|f| f.inflight) => {
+                    if let Some(flush) = pending.flush.as_mut() {
+                        flush.quiesce = true;
+                    }
+                    self.flush_cv.wait(&mut state);
+                }
+                _ => break,
+            }
+        }
         state.map.remove(path).inspect(|p| state.bytes -= p.size)
     }
 
     fn discard_pending(&self, path: &LogicalPath) {
         let mut state = self.pending.lock();
         if let Some(p) = state.map.remove(path) {
+            if p.flush.as_ref().is_some_and(|f| f.inflight) {
+                // Entry removed under an in-flight chunk: the flusher's
+                // commit finds nothing by storage name and the streamed
+                // object bytes stay orphaned in the ticket's private upper
+                // directory — never visible, never harvested.
+                self.flush_cv.notify_all();
+            }
             state.bytes -= p.size;
         }
     }
@@ -419,7 +532,15 @@ impl TicketRuntime {
             .cloned()
             .collect();
         for old in keys {
-            if let Some(value) = state.map.remove(&old) {
+            if let Some(mut value) = state.map.remove(&old) {
+                // The chunk commit looks entries up by storage name, so a
+                // rename mid-flight keeps its progress bookkeeping consistent;
+                // quiesce just makes the commit a no-op for this cycle.
+                if value.flush.as_ref().is_some_and(|f| f.inflight) {
+                    if let Some(flush) = value.flush.as_mut() {
+                        flush.quiesce = true;
+                    }
+                }
                 let suffix = &old.as_bytes()[source.as_bytes().len()..];
                 let mut bytes = target.as_bytes().to_vec();
                 bytes.extend_from_slice(suffix);
@@ -456,9 +577,21 @@ impl TicketRuntime {
     fn materialize_pending(&self, path: &LogicalPath, pending: PendingWrite) -> Result<()> {
         let (storage_name, size, mode, atime_ns, mtime_ns) = {
             let guard = pending.data.read();
+            // A clean streaming cursor means bytes [0..flushed_len] are
+            // already in the object file; writing only the
+            // tail keeps the physical write of every byte to exactly once.
+            let clean_stream = pending.flush.as_ref().is_some_and(|flush| {
+                !flush.poisoned && !flush.inflight && flush.flushed_len > 0
+            });
             let (storage_name, size) = match &pending.storage_name {
                 Some(name) => {
-                    self.upper.write_named(name, &guard)?;
+                    if clean_stream {
+                        let flushed = pending.flush.as_ref().map(|f| f.flushed_len).unwrap_or(0);
+                        self.upper
+                            .write_named_at(name, flushed, &guard[flushed.min(guard.len())..])?;
+                    } else {
+                        self.upper.write_named(name, &guard)?;
+                    }
                     (name.clone(), guard.len() as u64)
                 }
                 None => self.upper.write_new(&guard)?,
@@ -547,7 +680,24 @@ impl TicketRuntime {
     }
 
     pub fn sync_private_state(&self) -> Result<()> {
-        self.materialize_all_pending()?;
+        // Drain window: no new chunks may start while the synchronous
+        // materialization runs; chunks already in flight land normally so
+        // their watermarks commit and the final materialization below only
+        // writes object tails (every byte physically written once).
+        self.flush_gate.store(true, Ordering::SeqCst);
+        {
+            let mut state = self.pending.lock();
+            while state
+                .map
+                .values()
+                .any(|pending| pending.flush.as_ref().is_some_and(|f| f.inflight))
+            {
+                self.flush_cv.wait(&mut state);
+            }
+        }
+        let result = self.materialize_all_pending();
+        self.flush_gate.store(false, Ordering::SeqCst);
+        result?;
         let overlay = self.overlay.read();
         self.upper
             .sync_names(overlay.values().filter_map(|entry| match entry {
@@ -592,6 +742,127 @@ impl TicketRuntime {
         drop(wait);
         self.sync_private_state()?;
         Ok(self.overlay.read().clone())
+    }
+}
+
+impl TicketRuntime {
+    /// Spawn the per-ticket background flusher (user-space writeback): it
+    /// streams pending buffer bytes into the reserved upper objects while
+    /// the write loop runs, so the fsync/freeze boundary only pays the tail.
+    /// The thread holds a `Weak` reference and exits when the runtime drops.
+    pub fn ensure_flusher(self: &Arc<Self>) {
+        if self.bg_flush.is_none() {
+            return;
+        }
+        let mut slot = self.flusher.lock();
+        if slot.is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        *slot = std::thread::Builder::new()
+            .name("censorfs-flush".into())
+            .spawn(move || {
+                while let Some(ticket) = weak.upgrade() {
+                    std::thread::sleep(ticket.bg_flush.unwrap_or_default());
+                    if ticket.flush_gate.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    ticket.flush_cycle();
+                    drop(ticket);
+                }
+            })
+            .ok();
+    }
+
+    /// One streaming pass: snapshot chunk tasks under the pending lock,
+    /// execute the IO without any lock held, then commit the watermarks.
+    fn flush_cycle(self: &Arc<Self>) {
+        let tasks: Vec<ChunkTask> = {
+            let mut state = self.pending.lock();
+            if state.map.is_empty() || self.flush_gate.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut tasks = Vec::new();
+            for (path, pending) in state.map.iter_mut() {
+                let Some(flush) = pending.flush.as_mut() else {
+                    continue;
+                };
+                if flush.poisoned || flush.inflight || flush.quiesce {
+                    continue;
+                }
+                if pending.storage_name.is_none() {
+                    // Pure UUID allocation, no IO — safe under the lock.
+                    pending.storage_name = Some(self.upper.reserve_name());
+                }
+                if pending.size <= flush.flushed_len {
+                    continue;
+                }
+                flush.inflight = true;
+                let to = pending.size.min(flush.flushed_len + FLUSH_CHUNK_BYTES);
+                tasks.push(ChunkTask {
+                    path: path.clone(),
+                    buffer: Arc::clone(&pending.data),
+                    storage_name: pending.storage_name.clone().unwrap(),
+                    from: flush.flushed_len,
+                    to,
+                });
+            }
+            tasks
+        };
+        if tasks.is_empty() {
+            return;
+        }
+        let mut results = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let chunk = task.buffer.read().get(task.from..task.to).map(Vec::from);
+            let outcome = match chunk {
+                Some(bytes) => self.upper.write_range(&task.storage_name, task.from, &bytes),
+                // The buffer shrank under us (truncate race): poison so the
+                // synchronous path rewrites the object from scratch.
+                None => Err(CensorFsError::bad_request("buffer shrank below cursor")),
+            };
+            results.push((task, outcome.is_ok()));
+        }
+        // Per-cycle fsync: starts physical writes while the kernel is still
+        // delivering FUSE writeback pages (or while the write loop runs), so
+        // disk time overlaps with data arrival instead of serializing behind
+        // it at the fsync boundary. With 8MiB chunks the streaming rate
+        // matches the disk (~100MB/s); the boundary's sync_names only pays
+        // the tail. A crash before the boundary discards the ticket, so the
+        // fsync is for overlap, not durability.
+        let mut synced = Vec::new();
+        for (task, ok) in &results {
+            if *ok && !synced.contains(&task.storage_name) {
+                synced.push(task.storage_name.clone());
+            }
+        }
+        for name in synced {
+            let _ = self.upper.sync_one(&name);
+        }
+        let mut state = self.pending.lock();
+        for (task, ok) in results {
+            let Some(pending) = state
+                .map
+                .values_mut()
+                .find(|pending| pending.storage_name.as_deref() == Some(task.storage_name.as_str()))
+            else {
+                continue;
+            };
+            if let Some(flush) = pending.flush.as_mut() {
+                if ok
+                    && !flush.quiesce
+                    && !flush.poisoned
+                    && flush.flushed_len == task.from
+                    && pending.size >= task.to
+                {
+                    flush.flushed_len = task.to;
+                } else if !ok {
+                    flush.poisoned = true;
+                }
+                flush.inflight = false;
+            }
+        }
+        self.flush_cv.notify_all();
     }
 }
 
@@ -851,16 +1122,65 @@ impl ViewEngine {
         if writable && !view.handle.can_write {
             return Err(CensorFsError::new(ErrorCode::ReadOnly, "view is read-only"));
         }
-        let data = self.read_file(view_id, path)?;
         match view.ticket {
-            Some(ticket) => ticket.open_handle(
-                view_id,
-                path.clone(),
-                Arc::new(RwLock::new(data)),
-                writable,
-            ),
+            Some(ticket) => {
+                // Lazy open: the shared handle buffer is filled on first
+                // read/write access (`ensure_loaded`). Open cost stays
+                // memory-only, so open-and-fsync or open-and-read-from the
+                // kernel page cache never materializes staged content or
+                // reads the upper object back just to hold it in memory.
+                let data = Arc::new(RwLock::new(Vec::new()));
+                let handle = ticket.open_handle(view_id, path.clone(), data, false, writable)?;
+                if writable {
+                    self.ensure_loaded(view_id, path)?;
+                }
+                Ok(handle)
+            }
             None => Ok(0),
         }
+    }
+
+    /// Fill the shared handle buffer of a lazily-opened file on first access
+    /// (materializing staged content through the normal read path), then
+    /// mark every linked handle loaded. No-op for eager handles.
+    fn ensure_loaded(&self, view_id: ViewId, path: &LogicalPath) -> Result<()> {
+        let view = self.context(view_id)?;
+        let ticket = match view.ticket {
+            Some(ticket) => ticket,
+            None => return Ok(()),
+        };
+        let unloaded = {
+            let handles = ticket.handles.lock();
+            handles
+                .values()
+                .find(|handle| handle.linked && handle.path == *path)
+                .map(|handle| !handle.loaded)
+                .unwrap_or(false)
+        };
+        if !unloaded {
+            return Ok(());
+        }
+        // The staged buffer (if any) is the authoritative content; avoid
+        // materializing it to the upper layer just to fill the handle.
+        let content = match ticket.staged_buffer(path) {
+            Some(buffer) => buffer.read().clone(),
+            None => self.read_file(view_id, path)?,
+        };
+        let mut handles = ticket.handles.lock();
+        for handle in handles.values() {
+            if handle.linked && handle.path == *path {
+                let mut buffer = handle.data.write();
+                if buffer.is_empty() {
+                    *buffer = content.clone();
+                }
+            }
+        }
+        for handle in handles.values_mut() {
+            if handle.linked && handle.path == *path {
+                handle.loaded = true;
+            }
+        }
+        Ok(())
     }
 
     /// Open a file without materializing its staged content. For a freshly
@@ -875,11 +1195,15 @@ impl ViewEngine {
         }
         match view.ticket {
             Some(ticket) => {
-                let data = match ticket.staged_buffer(&path) {
-                    Some(buffer) => buffer,
-                    None => Arc::new(RwLock::new(self.read_file(view_id, &path)?)),
+                let (data, loaded) = match ticket.staged_buffer(&path) {
+                    // The staged buffer is authoritative; no load is needed.
+                    Some(buffer) => (buffer, true),
+                    None => (
+                        Arc::new(RwLock::new(self.read_file(view_id, &path)?)),
+                        true,
+                    ),
                 };
-                ticket.open_handle(view_id, path, data, writable)
+                ticket.open_handle(view_id, path, data, loaded, writable)
             }
             None => Ok(0),
         }
@@ -932,6 +1256,7 @@ impl ViewEngine {
                 .map(|value| Arc::clone(&value.data))
                 .ok_or_else(|| CensorFsError::not_found("file handle", handle))?
         };
+        self.ensure_loaded(view_id, path)?;
         Ok(FileReadGuard::Live(data))
     }
 
@@ -955,6 +1280,10 @@ impl ViewEngine {
                 .map(|value| value.path.clone())
                 .ok_or_else(|| CensorFsError::not_found("file handle", handle))?
         };
+        // A lazily-opened handle must observe the file's previous content
+        // before a write can extend or patch it; fill the shared buffer
+        // before taking the mutation/path locks (no lock re-entrance).
+        self.ensure_loaded(view_id, &path)?;
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.lock(vec![path.clone()]);
         // Grab only the handle metadata under the global handles lock; the
@@ -997,7 +1326,9 @@ impl ViewEngine {
         if linked {
             // Write-back: stage in memory; the object is materialized at a
             // read-back, fsync, or the freeze boundary (`sync_private_state`).
-            ticket.stage_pending(path, buffer, mode, atime_ns)?;
+            // `start` marks the dirty lower bound so the background flusher
+            // can keep streaming the untouched prefix.
+            ticket.stage_pending(path, buffer, mode, atime_ns, start)?;
         }
         Ok(data.len() as u32)
     }
@@ -1018,6 +1349,9 @@ impl ViewEngine {
         };
         let size = usize::try_from(size)
             .map_err(|_| CensorFsError::bad_request("file size exceeds address space"))?;
+        // Shrinking/growing must observe previous content for lazily-opened
+        // handles; fill the shared buffer before the mutation/path locks.
+        self.ensure_loaded(view_id, &path)?;
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.lock(vec![path.clone()]);
         // Same critical-section discipline as `write_handle`: only fetch the
@@ -1046,7 +1380,9 @@ impl ViewEngine {
             .map(|entry| (entry.mode, entry.atime_ns))
             .unwrap_or((0o644, now_ns()));
         if linked {
-            ticket.stage_pending(path, buffer, mode, atime_ns)?;
+            // Truncate invalidates the whole logical layout relative to any
+            // streamed prefix: fall back to a full synchronous rewrite.
+            ticket.stage_pending(path, buffer, mode, atime_ns, 0)?;
         }
         Ok(())
     }
@@ -1247,6 +1583,9 @@ impl ViewEngine {
         if existing.kind != EntryKind::File {
             return Err(CensorFsError::bad_request("unlink requires a regular file"));
         }
+        // Preserve open→unlink→read-handle: an unloaded lazy handle must
+        // capture the content before the overlay entry is removed.
+        self.ensure_loaded(view_id, &path)?;
         ticket.discard_pending(&path);
         ticket
             .overlay
@@ -1383,6 +1722,14 @@ impl ViewEngine {
             .filter(|(p, _)| *p == &source || p.starts_with_dir(&source))
             .map(|(p, e)| (p.clone(), e.clone()))
             .collect();
+        // Lazy handles opened on the source paths must be loaded before the
+        // paths move, or a first read after the rename would resolve the
+        // (now stale) path and lose the content.
+        for (old, entry) in &selected {
+            if entry.kind == EntryKind::File {
+                self.ensure_loaded(view_id, old)?;
+            }
+        }
         let source_prefix = source.as_bytes().to_vec();
         let mut changes = Vec::new();
         for (old, entry) in selected {

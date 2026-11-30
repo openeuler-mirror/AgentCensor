@@ -1088,6 +1088,10 @@ impl CensorFs {
         )?;
         self.inner.persist.sync_dir(&ticket_dir)?;
         let runtime = Arc::new(TicketRuntime::new(ticket.clone(), &ticket_dir)?);
+        // Per-ticket user-space writeback: stream pending buffer bytes to the
+        // upper objects while the write loop runs (disabled via
+        // CENSORFS_BG_FLUSH_MS=0).
+        runtime.ensure_flusher();
         {
             let mut state = self.inner.state.write();
             state.ticket_meta.insert(ticket_id, ticket.clone());

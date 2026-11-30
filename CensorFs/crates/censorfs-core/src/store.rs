@@ -26,27 +26,47 @@ struct ObjectRecord {
 
 /// Content-addressed objects are immutable, so verified reads can be cached.
 /// The cache is bounded by both entry count and total retained bytes.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ObjectCache {
     map: HashMap<(ObjectId, Digest), Arc<Vec<u8>>>,
     order: VecDeque<(ObjectId, Digest)>,
     bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
 }
 
 impl ObjectCache {
-    const MAX_ENTRIES: usize = 4096;
-    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    /// Bounds are tunable at daemon start via `CENSORFS_READ_CACHE_ENTRIES`
+    /// (default 4096) and `CENSORFS_READ_CACHE_MIB` (default 64); setting
+    /// `CENSORFS_READ_CACHE_MIB=0` disables the cache entirely.
+    fn new() -> Self {
+        let entries = std::env::var("CENSORFS_READ_CACHE_ENTRIES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(4096);
+        let mib = std::env::var("CENSORFS_READ_CACHE_MIB")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(64);
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            max_entries: entries,
+            max_bytes: mib.saturating_mul(1024 * 1024),
+        }
+    }
 
     fn get(&mut self, key: (ObjectId, Digest)) -> Option<Arc<Vec<u8>>> {
         self.map.get(&key).cloned()
     }
 
     fn insert(&mut self, key: (ObjectId, Digest), value: Arc<Vec<u8>>) {
-        if value.len() > Self::MAX_BYTES {
+        if value.len() > self.max_bytes {
             return;
         }
-        while self.map.len() >= Self::MAX_ENTRIES
-            || (self.bytes + value.len() > Self::MAX_BYTES && !self.order.is_empty())
+        while self.map.len() >= self.max_entries
+            || (self.bytes + value.len() > self.max_bytes && !self.order.is_empty())
         {
             let Some(evicted) = self.order.pop_front() else {
                 break;
@@ -72,7 +92,7 @@ impl VersionStore {
     pub fn new(persist: Persistence) -> Self {
         Self {
             persist,
-            cache: Arc::new(Mutex::new(ObjectCache::default())),
+            cache: Arc::new(Mutex::new(ObjectCache::new())),
         }
     }
 

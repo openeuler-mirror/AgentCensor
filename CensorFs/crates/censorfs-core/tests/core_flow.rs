@@ -1375,3 +1375,228 @@ fn every_persistence_boundary_recovers_to_a_valid_state() {
         assert_eq!(recovered.superblock().mode, FsMode::ReadWrite);
     }
 }
+
+const MIB: usize = 1024 * 1024;
+
+#[test]
+fn bg_flush_streams_before_fsync() {
+    let (_root, fs, head) = initialize();
+    let (_tx, ticket) = begin_ticket(&fs, "main");
+    let view = ticket.view.view_id;
+    fs.view_engine()
+        .create_file(view, path("big.bin"), b"", 0o644, true)
+        .unwrap();
+    let handle = fs
+        .view_engine()
+        .open_file(view, &path("big.bin"), true)
+        .unwrap();
+    let chunk = vec![7u8; MIB];
+    for i in 0..8 {
+        fs.view_engine()
+            .write_handle(view, handle, (i * MIB) as u64, &chunk)
+            .unwrap();
+    }
+    // Give the background flusher several cycles: the streamed prefix must
+    // land in the ticket's upper objects before any fsync/freeze boundary.
+    std::thread::sleep(Duration::from_millis(200));
+    let upper = _root
+        .path()
+        .join(".censorfs")
+        .join("tickets")
+        .join(ticket.ticket.ticket_id.to_string())
+        .join("upper");
+    let streamed: u64 = fs::read_dir(&upper)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum();
+    assert!(streamed > 0, "flusher wrote no bytes before fsync");
+
+    // Read-back and the freeze boundary must observe the full authoritative
+    // buffer regardless of how far the streaming got.
+    let read_back = fs.view_engine().read_file(view, &path("big.bin")).unwrap();
+    assert_eq!(read_back.len(), 8 * MIB);
+    assert!(read_back.iter().all(|&byte| byte == 7));
+    fs.view_engine().release_file(view, handle).unwrap();
+    let candidate = fs
+        .prepare_ticket(
+            RequestId::new(),
+            ticket.ticket.ticket_id,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .candidate
+        .candidate_id;
+    fs.publish(RequestId::new(), candidate, "bg-flush", head).unwrap();
+    let published = fs.open_branch_view(&branch("main"), 1000, 1000).unwrap();
+    assert_eq!(
+        fs.view_engine()
+            .read_file(published.view_id, &path("big.bin"))
+            .unwrap(),
+        read_back
+    );
+}
+
+#[test]
+fn bg_flush_overwrite_fallback() {
+    let (_root, fs, _initial) = initialize();
+    let (_tx, ticket) = begin_ticket(&fs, "main");
+    let view = ticket.view.view_id;
+    fs.view_engine()
+        .create_file(view, path("over.bin"), b"", 0o644, true)
+        .unwrap();
+    let handle = fs
+        .view_engine()
+        .open_file(view, &path("over.bin"), true)
+        .unwrap();
+    let chunk = vec![1u8; MIB];
+    for i in 0..4 {
+        fs.view_engine()
+            .write_handle(view, handle, (i * MIB) as u64, &chunk)
+            .unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    // A write landing below the streaming watermark poisons the cursor: the
+    // materialization must fall back to a full synchronous rewrite and the
+    // result must be byte-exact.
+    let patch = vec![9u8; 4096];
+    fs.view_engine()
+        .write_handle(view, handle, 0, &patch)
+        .unwrap();
+    let mut expected = vec![1u8; 4 * MIB];
+    expected[..4096].copy_from_slice(&patch);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        fs.view_engine().read_file(view, &path("over.bin")).unwrap(),
+        expected
+    );
+    fs.view_engine().release_file(view, handle).unwrap();
+    fs.prepare_ticket(
+        RequestId::new(),
+        ticket.ticket.ticket_id,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        fs.view_engine().read_file(view, &path("over.bin")).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn fsync_durability_equivalence() {
+    let (_root, fs, head) = initialize();
+    let (_tx, ticket) = begin_ticket(&fs, "main");
+    let view = ticket.view.view_id;
+    fs.view_engine()
+        .create_file(view, path("mixed.bin"), b"", 0o644, true)
+        .unwrap();
+    let handle = fs
+        .view_engine()
+        .open_file(view, &path("mixed.bin"), true)
+        .unwrap();
+    let unit = vec![1u8; MIB / 2];
+    fs.view_engine()
+        .write_handle(view, handle, 0, &unit)
+        .unwrap();
+    fs.view_engine()
+        .write_handle(view, handle, unit.len() as u64, &unit)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    // Shrink through truncate (poisons any streamed prefix) and regrow.
+    fs.view_engine()
+        .truncate_handle(view, handle, (unit.len() + 100) as u64)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    let regrow = vec![3u8; unit.len() - 100];
+    fs.view_engine()
+        .write_handle(view, handle, (unit.len() + 100) as u64, &regrow)
+        .unwrap();
+
+    // Buffer after the sequence: 1MiB of 1s shrunk to 512KiB+100, then
+    // regrown with 3s to exactly 1MiB.
+    let mut expected = vec![1u8; unit.len() + 100];
+    expected.extend_from_slice(&regrow);
+    assert_eq!(
+        fs.view_engine().read_file(view, &path("mixed.bin")).unwrap(),
+        expected
+    );
+    fs.view_engine().release_file(view, handle).unwrap();
+    let candidate = fs
+        .prepare_ticket(
+            RequestId::new(),
+            ticket.ticket.ticket_id,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .candidate
+        .candidate_id;
+    fs.publish(RequestId::new(), candidate, "flush", head).unwrap();
+    let published = fs.open_branch_view(&branch("main"), 1000, 1000).unwrap();
+    assert_eq!(
+        fs.view_engine()
+            .read_file(published.view_id, &path("mixed.bin"))
+            .unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn bg_flush_concurrent_writes_never_tear() {
+    let (_root, fs, _initial) = initialize();
+    let (_tx, ticket) = begin_ticket(&fs, "main");
+    let view_id = ticket.view.view_id;
+    fs.view_engine()
+        .create_file(view_id, path("race.bin"), b"", 0o644, true)
+        .unwrap();
+    let handle = fs
+        .view_engine()
+        .open_file(view_id, &path("race.bin"), true)
+        .unwrap();
+    let region = 512 * 1024;
+    let threads: Vec<_> = (0..4u64)
+        .map(|worker| {
+            let fs = fs.clone();
+            std::thread::spawn(move || {
+                let engine = fs.view_engine_arc();
+                // Reopen the shared buffer through the handle table is not
+                // possible per worker; write through the same handle is
+                // serialized per region by disjoint offsets.
+                for step in 0..8u64 {
+                    let offset = worker * region as u64 + step * (region as u64 / 8);
+                    let payload = vec![0xA0 + worker as u8; region / 8];
+                    engine
+                        .write_handle(view_id, handle, offset, &payload)
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let mut expected = vec![0u8; 4 * region];
+    for worker in 0..4u64 {
+        let fill = vec![0xA0 + worker as u8; region];
+        let base = worker as usize * region;
+        expected[base..base + region].copy_from_slice(&fill);
+    }
+    assert_eq!(
+        fs.view_engine()
+            .read_file(view_id, &path("race.bin"))
+            .unwrap(),
+        expected
+    );
+    fs.view_engine().release_file(view_id, handle).unwrap();
+    fs.prepare_ticket(
+        RequestId::new(),
+        ticket.ticket.ticket_id,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        fs.view_engine()
+            .read_file(view_id, &path("race.bin"))
+            .unwrap(),
+        expected
+    );
+}
