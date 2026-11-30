@@ -85,7 +85,9 @@ impl Drop for MutationGuard<'_> {
 struct OpenHandle {
     view_id: ViewId,
     path: LogicalPath,
-    data: Vec<u8>,
+    /// Shared across all linked handles of the same path so a write is
+    /// visible to every handle without copying the whole buffer.
+    data: Arc<RwLock<Vec<u8>>>,
     writable: bool,
     linked: bool,
 }
@@ -96,6 +98,7 @@ pub struct TicketRuntime {
     pub overlay: RwLock<BTreeMap<LogicalPath, OverlayEntry>>,
     upper: UpperDirectory,
     delta_path: PathBuf,
+    delta_file: Mutex<File>,
     delta_seq: AtomicU64,
     inflight: AtomicU64,
     writable_handles: AtomicU64,
@@ -113,11 +116,15 @@ impl TicketRuntime {
         if !delta_path.exists() {
             File::create(&delta_path)?.sync_all()?;
         }
+        let delta_file = OpenOptions::new()
+            .append(true)
+            .open(&delta_path)?;
         Ok(Self {
             meta: RwLock::new(meta),
             overlay: RwLock::new(BTreeMap::new()),
             upper,
             delta_path,
+            delta_file: Mutex::new(delta_file),
             delta_seq: AtomicU64::new(0),
             inflight: AtomicU64::new(0),
             writable_handles: AtomicU64::new(0),
@@ -154,7 +161,15 @@ impl TicketRuntime {
             ));
         }
         let handle = self.next_handle.fetch_add(1, Ordering::SeqCst);
-        self.handles.lock().insert(
+        let mut handles = self.handles.lock();
+        // Linked handles of the same path share one buffer, mirroring the
+        // previous replace_linked_data propagation semantics.
+        let data = handles
+            .values()
+            .find(|value| value.linked && value.path == path)
+            .map(|value| Arc::clone(&value.data))
+            .unwrap_or_else(|| Arc::new(RwLock::new(data)));
+        handles.insert(
             handle,
             OpenHandle {
                 view_id,
@@ -164,6 +179,7 @@ impl TicketRuntime {
                 linked: true,
             },
         );
+        drop(handles);
         if writable {
             self.writable_handles.fetch_add(1, Ordering::SeqCst);
         }
@@ -198,9 +214,13 @@ impl TicketRuntime {
     }
 
     fn mark_unlinked(&self, path: &LogicalPath) {
-        for handle in self.handles.lock().values_mut() {
-            if &handle.path == path {
+        let mut handles = self.handles.lock();
+        for handle in handles.values_mut() {
+            if &handle.path == path && handle.linked {
                 handle.linked = false;
+                // Detach from the shared buffer so this handle diverges.
+                let detached = Arc::clone(&handle.data);
+                handle.data = Arc::new(RwLock::new(detached.read().clone()));
             }
         }
     }
@@ -218,11 +238,17 @@ impl TicketRuntime {
         }
     }
 
-    fn replace_linked_data(&self, path: &LogicalPath, data: &[u8]) {
-        for handle in self.handles.lock().values_mut() {
-            if handle.linked && &handle.path == path {
-                handle.data = data.to_vec();
-            }
+    /// All linked handles of a path share one buffer (see [`OpenHandle::data`]),
+    /// so writing through any one of them reaches every linked handle.
+    fn update_linked_buffers(&self, path: &LogicalPath, data: &[u8]) {
+        let mut handles = self.handles.lock();
+        if let Some(handle) = handles
+            .values_mut()
+            .find(|value| value.linked && value.path == *path)
+        {
+            let mut buffer = handle.data.write();
+            buffer.clear();
+            buffer.extend_from_slice(data);
         }
     }
 
@@ -253,11 +279,8 @@ impl TicketRuntime {
             new_path,
             overlay,
         };
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.delta_path)?;
-        codec::write_journal_frame(&mut file, &record)?;
+        let mut file = self.delta_file.lock();
+        codec::write_journal_frame(&mut *file, &record)?;
         Ok(())
     }
 
@@ -550,8 +573,9 @@ impl ViewEngine {
             .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
         let start = usize::try_from(offset)
             .unwrap_or(usize::MAX)
-            .min(file.data.len());
-        Ok(file.data[start..start.saturating_add(size as usize).min(file.data.len())].to_vec())
+            .min(file.data.read().len());
+        let buffer = file.data.read();
+        Ok(buffer[start..start.saturating_add(size as usize).min(buffer.len())].to_vec())
     }
 
     pub fn write_handle(
@@ -576,7 +600,7 @@ impl ViewEngine {
         };
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.lock(vec![path.clone()]);
-        let (contents, linked, mode, atime_ns) = {
+        let (buffer, linked, mode, atime_ns) = {
             let mut handles = ticket.handles.lock();
             let file = handles
                 .get_mut(&handle)
@@ -593,20 +617,23 @@ impl ViewEngine {
             let end = start
                 .checked_add(data.len())
                 .ok_or_else(|| CensorFsError::bad_request("write range overflows"))?;
-            if file.data.len() < end {
-                file.data.resize(end, 0);
+            {
+                let mut contents = file.data.write();
+                if contents.len() < end {
+                    contents.resize(end, 0);
+                }
+                contents[start..end].copy_from_slice(data);
             }
-            file.data[start..end].copy_from_slice(data);
             let (mode, atime_ns) = Self::lookup_in(&view, &file.path)
                 .map(|entry| (entry.mode, entry.atime_ns))
                 .unwrap_or((0o644, now_ns()));
-            (file.data.clone(), file.linked, mode, atime_ns)
+            (Arc::clone(&file.data), file.linked, mode, atime_ns)
         };
         if linked {
-            ticket.replace_linked_data(&path, &contents);
-        }
-        if linked {
-            let (storage_name, size) = Self::new_upper_file(ticket, &contents)?;
+            let (storage_name, size) = {
+                let snapshot = buffer.read();
+                Self::new_upper_file(ticket, &snapshot)?
+            };
             let entry = OverlayEntry::File {
                 storage_name,
                 mode,
@@ -638,7 +665,7 @@ impl ViewEngine {
             .map_err(|_| CensorFsError::bad_request("file size exceeds address space"))?;
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.lock(vec![path.clone()]);
-        let (contents, linked, mode, atime_ns) = {
+        let (buffer, linked, mode, atime_ns) = {
             let mut handles = ticket.handles.lock();
             let file = handles
                 .get_mut(&handle)
@@ -650,17 +677,17 @@ impl ViewEngine {
                     "file handle is read-only",
                 ));
             }
-            file.data.resize(size, 0);
+            file.data.write().resize(size, 0);
             let (mode, atime_ns) = Self::lookup_in(&view, &file.path)
                 .map(|entry| (entry.mode, entry.atime_ns))
                 .unwrap_or((0o644, now_ns()));
-            (file.data.clone(), file.linked, mode, atime_ns)
+            (Arc::clone(&file.data), file.linked, mode, atime_ns)
         };
         if linked {
-            ticket.replace_linked_data(&path, &contents);
-        }
-        if linked {
-            let (storage_name, length) = Self::new_upper_file(ticket, &contents)?;
+            let (storage_name, length) = {
+                let snapshot = buffer.read();
+                Self::new_upper_file(ticket, &snapshot)?
+            };
             let entry = OverlayEntry::File {
                 storage_name,
                 mode,
@@ -743,7 +770,7 @@ impl ViewEngine {
             size,
         };
         ticket.overlay.write().insert(path.clone(), entry.clone());
-        ticket.replace_linked_data(&path, data);
+        ticket.update_linked_buffers(&path, data);
         ticket.append_delta(DeltaOp::Upsert, path, None, Some(entry))
     }
 
@@ -793,6 +820,41 @@ impl ViewEngine {
         ticket.append_delta(DeltaOp::Mkdir, path, None, Some(entry))
     }
 
+    /// Collect direct children of `directory` using a BTreeMap range scan
+    /// over its subtree (O(subtree)) instead of walking every manifest entry.
+    fn direct_children<V>(
+        directory: &LogicalPath,
+        entries: &BTreeMap<LogicalPath, V>,
+        paths: &mut BTreeSet<LogicalPath>,
+    ) {
+        if directory.is_root() {
+            // Path ordering is lexicographic over full bytes, so root children
+            // are interleaved with their subtrees; a full scan is required.
+            for path in entries.keys() {
+                if path.parent().as_ref() == Some(directory) {
+                    paths.insert(path.clone());
+                }
+            }
+            return;
+        }
+        let mut prefix = directory.as_bytes().to_vec();
+        prefix.push(b'/');
+        // Range starts at `directory` itself: all descendants sort directly
+        // after it in lexicographic order. The prefix is compared as raw
+        // bytes because `LogicalPath::new` rejects trailing slashes.
+        for (path, _) in entries.range(directory.clone()..) {
+            if path == directory {
+                continue;
+            }
+            if !path.as_bytes().starts_with(&prefix) {
+                break;
+            }
+            if path.parent().as_ref() == Some(directory) {
+                paths.insert(path.clone());
+            }
+        }
+    }
+
     pub fn readdir(&self, view_id: ViewId, directory: &LogicalPath) -> Result<Vec<ManifestEntry>> {
         let view = self.context(view_id)?;
         let dir = Self::lookup_in(&view, directory)
@@ -801,17 +863,10 @@ impl ViewEngine {
             return Err(CensorFsError::bad_request("path is not a directory"));
         }
         let mut paths = BTreeSet::new();
-        for path in view.manifest.entries.keys() {
-            if path.parent().as_ref() == Some(directory) {
-                paths.insert(path.clone());
-            }
-        }
+        Self::direct_children(directory, &view.manifest.entries, &mut paths);
         if let Some(ticket) = &view.ticket {
-            for path in ticket.overlay.read().keys() {
-                if path.parent().as_ref() == Some(directory) {
-                    paths.insert(path.clone());
-                }
-            }
+            let overlay = ticket.overlay.read();
+            Self::direct_children(directory, &overlay, &mut paths);
         }
         Ok(paths
             .into_iter()

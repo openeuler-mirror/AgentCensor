@@ -27,7 +27,7 @@ pub struct FuseViewAdapter {
     writable: bool,
     inode_to_path: RwLock<HashMap<u64, LogicalPath>>,
     path_to_inode: RwLock<HashMap<LogicalPath, u64>>,
-    directories: Mutex<HashMap<u64, Vec<(u64, FileType, String)>>>,
+    directories: Mutex<HashMap<u64, Arc<Vec<(u64, FileType, String)>>>>,
     next_directory: AtomicU64,
 }
 
@@ -312,7 +312,7 @@ impl Filesystem for FuseViewAdapter {
         mut reply: ReplyDirectory,
     ) {
         let result = if _fh == 0 {
-            self.directory_snapshot(ino)
+            self.directory_snapshot(ino).map(Arc::new)
         } else {
             self.directories
                 .lock()
@@ -323,9 +323,9 @@ impl Filesystem for FuseViewAdapter {
         match result {
             Ok(rows) => {
                 for (index, (inode, kind, name)) in
-                    rows.into_iter().enumerate().skip(offset.max(0) as usize)
+                    rows.iter().enumerate().skip(offset.max(0) as usize)
                 {
-                    if reply.add(inode, (index + 1) as i64, kind, name) {
+                    if reply.add(*inode, (index + 1) as i64, *kind, name.as_str()) {
                         break;
                     }
                 }
@@ -339,7 +339,7 @@ impl Filesystem for FuseViewAdapter {
         match self.directory_snapshot(ino) {
             Ok(snapshot) => {
                 let handle = self.next_directory.fetch_add(1, Ordering::SeqCst);
-                self.directories.lock().insert(handle, snapshot);
+                self.directories.lock().insert(handle, Arc::new(snapshot));
                 reply.opened(handle, 0);
             }
             Err(error) => reply.error(errno(&error)),
