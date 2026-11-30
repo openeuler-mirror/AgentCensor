@@ -1803,3 +1803,103 @@ fn concurrent_per_file_fsync_never_corrupts() {
         );
     }
 }
+
+/// Stress: `setattr` (chmod/utimens), plain `lookup` and per-file `fsync`
+/// run concurrently on the same entry set. The old lock order (an overlay
+/// read guard held across the pending lock in `lookup_in`) deadlocked the
+/// mount under this mix; the rare interleaving can't be forced deterministically
+/// here, so the watchdog only turns any hang into a failure.
+#[test]
+fn concurrent_setattr_and_fsync_never_deadlocks() {
+    let (_root, fs, _head) = initialize();
+    let (_tx, ticket) = begin_ticket(&fs, "main");
+    let view_id = ticket.view.view_id;
+    let files: Vec<String> = (0..8).map(|index| format!("setattr-fsync-{index}.bin")).collect();
+    let handles: Vec<u64> = files
+        .iter()
+        .map(|name| {
+            fs.view_engine()
+                .create_file(view_id, path(name), b"", 0o644, true)
+                .unwrap();
+            fs.view_engine().open_file(view_id, &path(name), true).unwrap()
+        })
+        .collect();
+    let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let region = 32 * 1024;
+    let writers: Vec<_> = files
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(worker, name)| {
+            let fs = fs.clone();
+            let finished = Arc::clone(&finished);
+            let handle = handles[worker];
+            std::thread::spawn(move || {
+                let engine = fs.view_engine_arc();
+                let fill = vec![0x40 + worker as u8; region];
+                for step in 0..64u64 {
+                    engine
+                        .write_handle(view_id, handle, step * region as u64, &fill)
+                        .unwrap();
+                    engine.fsync(view_id, &path(&name)).unwrap();
+                }
+                finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        })
+        .collect();
+    let meta: Vec<_> = (0..2)
+        .map(|meta_worker| {
+            let fs = fs.clone();
+            let finished = Arc::clone(&finished);
+            let names = files.clone();
+            std::thread::spawn(move || {
+                let engine = fs.view_engine_arc();
+                for step in 0..600u64 {
+                    let name = &names[(step as usize + meta_worker) % names.len()];
+                    engine.chmod(view_id, path(name), 0o600).unwrap();
+                    engine.utimens(view_id, path(name), step, step).unwrap();
+                }
+                finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        })
+        .collect();
+    // Plain lookups (the adapter's `getattr`/`setattr` prefix) keep taking the
+    // overlay read guard and then the pending table, which is the second half
+    // of the old inverted lock order.
+    let lookups: Vec<_> = (0..2)
+        .map(|lookup_worker| {
+            let fs = fs.clone();
+            let finished = Arc::clone(&finished);
+            let names = files.clone();
+            std::thread::spawn(move || {
+                let engine = fs.view_engine_arc();
+                for step in 0..3000u64 {
+                    let name = &names[(step as usize + lookup_worker) % names.len()];
+                    let _ = engine.lookup(view_id, &path(name));
+                }
+                finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        })
+        .collect();
+    let total = writers.len() + meta.len() + lookups.len();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while finished.load(std::sync::atomic::Ordering::SeqCst) < total {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "setattr and fsync deadlocked on the overlay/pending lock order"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for thread in writers {
+        thread.join().unwrap();
+    }
+    for thread in meta {
+        thread.join().unwrap();
+    }
+    for thread in lookups {
+        thread.join().unwrap();
+    }
+    for handle in handles {
+        fs.view_engine().release_file(view_id, handle).unwrap();
+    }
+}
