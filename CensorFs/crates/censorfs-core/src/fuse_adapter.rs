@@ -17,8 +17,19 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ROOT_INO: u64 = 1;
-const ZERO_TTL: Duration = Duration::from_secs(0);
 const READ_TTL: Duration = Duration::from_secs(60);
+/// Optional attr/entry TTL for writable views (`CENSORFS_ATTR_TTL_MS`,
+/// default 0 = strict zero-TTL). Safe because a ticket view is single-mount,
+/// single-writer: within-view self-visibility is preserved by the kernel's
+/// own dentry/inode cache on its operations, and nothing is published before
+/// the freeze boundary, so cross-view visibility semantics are unchanged.
+fn writable_attr_ttl() -> Duration {
+    let millis = std::env::var("CENSORFS_ATTR_TTL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    Duration::from_millis(millis)
+}
 
 #[derive(Debug)]
 pub struct FuseViewAdapter {
@@ -29,6 +40,10 @@ pub struct FuseViewAdapter {
     path_to_inode: RwLock<HashMap<LogicalPath, u64>>,
     directories: Mutex<HashMap<u64, Arc<Vec<(u64, FileType, String)>>>>,
     next_directory: AtomicU64,
+    /// readdir snapshot cache keyed by inode, storing the engine's
+    /// directory_version at build time; entries are rebuilt when the version
+    /// moves so listings never go stale after create/unlink/rename.
+    snapshot_cache: Mutex<HashMap<u64, (u64, Arc<Vec<(u64, FileType, String)>>)>>,
 }
 
 impl FuseViewAdapter {
@@ -43,12 +58,13 @@ impl FuseViewAdapter {
             path_to_inode: RwLock::new(HashMap::from([(root, ROOT_INO)])),
             directories: Mutex::new(HashMap::new()),
             next_directory: AtomicU64::new(1),
+            snapshot_cache: Mutex::new(HashMap::new()),
         })
     }
 
     fn ttl(&self) -> Duration {
         if self.writable {
-            ZERO_TTL
+            writable_attr_ttl()
         } else {
             READ_TTL
         }
@@ -135,6 +151,30 @@ impl FuseViewAdapter {
         }
     }
 
+    /// Version-checked readdir snapshot. For ticket views the engine's
+    /// directory_version invalidates on any name mutation; manifest-only
+    /// views are immutable and cache forever.
+    fn cached_snapshot(
+        &self,
+        inode: u64,
+    ) -> crate::Result<Arc<Vec<(u64, FileType, String)>>> {
+        let version = self
+            .engine
+            .view(self.view_id)
+            .map(|_| self.engine.directory_version(self.view_id))
+            .unwrap_or(0);
+        if let Some((cached_version, snapshot)) = self.snapshot_cache.lock().get(&inode) {
+            if *cached_version == version {
+                return Ok(Arc::clone(snapshot));
+            }
+        }
+        let snapshot = Arc::new(self.directory_snapshot(inode)?);
+        self.snapshot_cache
+            .lock()
+            .insert(inode, (version, Arc::clone(&snapshot)));
+        Ok(snapshot)
+    }
+
     fn directory_snapshot(&self, inode: u64) -> crate::Result<Vec<(u64, FileType, String)>> {
         let path = self.path(inode)?;
         let entries = self.engine.readdir(self.view_id, &path)?;
@@ -175,6 +215,31 @@ fn worker_threads() -> usize {
         })
 }
 
+/// Kernel write-back cache mode (`CENSORFS_FUSE_WRITEBACK=1`, default off).
+/// Buffered writes/reads then live in the kernel page cache — the same
+/// caching tier native ext4 enjoys — instead of per-request DIRECT_IO
+/// round-trips. Durability is unchanged: the freeze boundary remains the
+/// persistence point, but callers MUST issue `syncfs` (or fsync every open
+/// file) on the mount before freeze, otherwise dirty kernel pages have not
+/// reached the daemon yet. Crash semantics match the strict mode: data not
+/// frozen at crash time is lost, which is identical to losing the in-daemon
+/// pending table.
+fn writeback_cache() -> bool {
+    std::env::var("CENSORFS_FUSE_WRITEBACK")
+        .ok()
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+/// FUSE max_write in KiB (`CENSORFS_MAX_WRITE_KIB`); unset keeps the fuser
+/// default. Larger values amortize the per-request round-trip for big IO.
+fn max_write_bytes() -> Option<usize> {
+    std::env::var("CENSORFS_MAX_WRITE_KIB")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|kib| kib.saturating_mul(1024))
+        .filter(|bytes| *bytes > 0)
+}
+
 pub fn spawn_session(
     engine: Arc<ViewEngine>,
     view_id: ViewId,
@@ -212,10 +277,21 @@ impl Filesystem for FuseViewAdapter {
         _request: &Request<'_>,
         config: &mut KernelConfig,
     ) -> std::result::Result<(), libc::c_int> {
-        // More in-flight background requests: without this the kernel
-        // throttles async reads/writes to the default 16, capping
-        // multi-threaded DIRECT_IO throughput.
-        let _ = config.set_max_background(64);
+        // More in-flight background requests: the kernel counts every async
+        // READ/WRITE (including writeback-cache flush pages) against this
+        // budget and throttles writers once it is exhausted. The default 16
+        // and even 64 cap writeback throughput; 1024 keeps the writeback
+        // pipeline full under the multi-thread dispatch loop.
+        let _ = config.set_max_background(1024);
+        let _ = config.set_congestion_threshold(768);
+        if let Some(bytes) = max_write_bytes() {
+            let _ = config.set_max_write(bytes as u32);
+        }
+        if writeback_cache() && self.writable {
+            // Kernel write-back page cache for buffered IO (see
+            // `writeback_cache` for the freeze/syncfs constraint).
+            let _ = config.add_capabilities(fuser::consts::FUSE_WRITEBACK_CACHE);
+        }
         Ok(())
     }
 
@@ -252,7 +328,7 @@ impl Filesystem for FuseViewAdapter {
             Ok(value) => value,
             Err(error) => return reply.error(errno(&error)),
         };
-        let open_flags = if self.writable {
+        let open_flags = if self.writable && !writeback_cache() {
             fuser::consts::FOPEN_DIRECT_IO
         } else {
             fuser::consts::FOPEN_KEEP_CACHE
@@ -332,7 +408,7 @@ impl Filesystem for FuseViewAdapter {
         mut reply: ReplyDirectory,
     ) {
         let result = if _fh == 0 {
-            self.directory_snapshot(ino).map(Arc::new)
+            self.cached_snapshot(ino)
         } else {
             self.directories
                 .lock()
@@ -356,10 +432,10 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn opendir(&self, _request: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
-        match self.directory_snapshot(ino) {
+        match self.cached_snapshot(ino) {
             Ok(snapshot) => {
                 let handle = self.next_directory.fetch_add(1, Ordering::SeqCst);
-                self.directories.lock().insert(handle, Arc::new(snapshot));
+                self.directories.lock().insert(handle, Arc::clone(&snapshot));
                 reply.opened(handle, 0);
             }
             Err(error) => reply.error(errno(&error)),
@@ -395,7 +471,7 @@ impl Filesystem for FuseViewAdapter {
             self.engine.lookup(self.view_id, &path)
         });
         match result {
-            Ok(entry) => reply.entry(&ZERO_TTL, &self.attr(&entry), 0),
+            Ok(entry) => reply.entry(&self.ttl(), &self.attr(&entry), 0),
             Err(error) => reply.error(errno(&error)),
         }
     }
@@ -413,9 +489,11 @@ impl Filesystem for FuseViewAdapter {
         let result = self.child(parent, name).and_then(|path| {
             self.engine
                 .create_file(self.view_id, path.clone(), &[], mode, true)?;
-            let handle = self.engine.open_file(
+            // Open without materializing the just-staged content: the handle
+            // shares the pending buffer, keeping CREATE memory-only.
+            let handle = self.engine.open_created(
                 self.view_id,
-                &path,
+                path.clone(),
                 flags & (libc::O_WRONLY | libc::O_RDWR) != 0,
             )?;
             let entry = self.engine.lookup(self.view_id, &path)?;
@@ -423,11 +501,15 @@ impl Filesystem for FuseViewAdapter {
         });
         match result {
             Ok((entry, handle)) => reply.created(
-                &ZERO_TTL,
+                &self.ttl(),
                 &self.attr(&entry),
                 0,
                 handle,
-                fuser::consts::FOPEN_DIRECT_IO,
+                if self.writable && !writeback_cache() {
+                    fuser::consts::FOPEN_DIRECT_IO
+                } else {
+                    fuser::consts::FOPEN_KEEP_CACHE
+                },
             ),
             Err(error) => reply.error(errno(&error)),
         }
@@ -510,6 +592,20 @@ impl Filesystem for FuseViewAdapter {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(errno(&error)),
         }
+    }
+
+    /// close() in writeback-cache mode; the kernel sends FLUSH per open
+    /// description. Acknowledge so close succeeds (page writeback itself is
+    /// asynchronous; freeze safety relies on a prior `syncfs`).
+    fn flush(
+        &self,
+        _request: &Request<'_>,
+        _ino: u64,
+        _fh: u64,
+        _lock_owner: u64,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
     }
 
     fn setattr(

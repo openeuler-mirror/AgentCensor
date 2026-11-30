@@ -126,6 +126,9 @@ struct OpenHandle {
 
 /// A write staged in memory: the shared handle buffer plus the metadata to
 /// apply when the object is eventually materialized into the upper layer.
+/// `storage_name` is set for deferred creations (see `create_file`): the
+/// content goes to that reserved name at materialization instead of a fresh
+/// `write_new` allocation, keeping the overlay entry valid.
 #[derive(Debug)]
 struct PendingWrite {
     data: Arc<RwLock<Vec<u8>>>,
@@ -133,6 +136,7 @@ struct PendingWrite {
     atime_ns: u64,
     mtime_ns: u64,
     size: usize,
+    storage_name: Option<String>,
 }
 
 /// In-memory write-back state for one ticket. Data becomes an upper-layer
@@ -164,6 +168,7 @@ pub struct TicketRuntime {
     handles: Mutex<HashMap<u64, OpenHandle>>,
     pending: Mutex<PendingState>,
     next_handle: AtomicU64,
+    directory_version: AtomicU64,
 }
 
 impl TicketRuntime {
@@ -191,6 +196,7 @@ impl TicketRuntime {
             handles: Mutex::new(HashMap::new()),
             pending: Mutex::new(PendingState::default()),
             next_handle: AtomicU64::new(1),
+            directory_version: AtomicU64::new(0),
         })
     }
 
@@ -204,11 +210,21 @@ impl TicketRuntime {
         self.inflight.load(Ordering::SeqCst)
     }
 
+    /// Monotonic counter over name-changing mutations of this ticket; used
+    /// as the readdir snapshot cache generation in the FUSE adapter.
+    pub fn directory_version(&self) -> u64 {
+        self.directory_version.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_directory_version(&self) {
+        self.directory_version.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn open_handle(
         &self,
         view_id: ViewId,
         path: LogicalPath,
-        data: Vec<u8>,
+        data: Arc<RwLock<Vec<u8>>>,
         writable: bool,
     ) -> Result<u64> {
         let meta = self.meta.read();
@@ -226,7 +242,7 @@ impl TicketRuntime {
             .values()
             .find(|value| value.linked && value.path == path)
             .map(|value| Arc::clone(&value.data))
-            .unwrap_or_else(|| Arc::new(RwLock::new(data)));
+            .unwrap_or_else(|| data);
         handles.insert(
             handle,
             OpenHandle {
@@ -312,6 +328,8 @@ impl TicketRuntime {
 
     /// Stage a linked write in memory. The buffer is shared with every
     /// linked handle of `path`, so later writes keep the staged data current.
+    /// A previously reserved creation name (see `stage_create`) survives the
+    /// restage so materialization keeps honoring the overlay entry.
     fn stage_pending(
         &self,
         path: LogicalPath,
@@ -322,9 +340,13 @@ impl TicketRuntime {
         let size = data.read().len();
         let write_through = {
             let mut state = self.pending.lock();
+            let storage_name = state
+                .map
+                .get(&path)
+                .and_then(|old| old.storage_name.clone());
             if let Some(old) = state
                 .map
-                .insert(path.clone(), PendingWrite { data, mode, atime_ns, mtime_ns: now_ns(), size })
+                .insert(path.clone(), PendingWrite { data, mode, atime_ns, mtime_ns: now_ns(), size, storage_name })
             {
                 state.bytes -= old.size;
             }
@@ -340,6 +362,39 @@ impl TicketRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Stage a deferred creation: the overlay entry already references a
+    /// reserved upper-object name, but neither the object nor the journal
+    /// Upsert exist yet. Both appear at the next materialization point —
+    /// mirroring the write-back rule that the freeze boundary is the
+    /// durability point of a ticket.
+    fn stage_create(
+        &self,
+        path: LogicalPath,
+        data: Arc<RwLock<Vec<u8>>>,
+        mode: u32,
+        atime_ns: u64,
+        storage_name: String,
+    ) -> Result<()> {
+        let size = data.read().len();
+        let mut state = self.pending.lock();
+        if let Some(old) = state.map.insert(
+            path,
+            PendingWrite { data, mode, atime_ns, mtime_ns: now_ns(), size, storage_name: Some(storage_name) },
+        ) {
+            state.bytes -= old.size;
+        }
+        state.bytes += size;
+        Ok(())
+    }
+
+    /// Shared staged buffer for `path`, if one is pending. Peeking (not
+    /// taking) lets a handle open share the exact buffer that will be
+    /// materialized later, so a freshly created file can be opened without
+    /// forcing the deferred materialization.
+    fn staged_buffer(&self, path: &LogicalPath) -> Option<Arc<RwLock<Vec<u8>>>> {
+        self.pending.lock().map.get(path).map(|p| Arc::clone(&p.data))
     }
 
     fn take_pending(&self, path: &LogicalPath) -> Option<PendingWrite> {
@@ -395,11 +450,19 @@ impl TicketRuntime {
     }
 
     /// Turn a staged write into a real upper-layer object and record it in
-    /// the overlay plus the delta journal (single Upsert frame).
+    /// the overlay plus the delta journal (single Upsert frame). A reserved
+    /// name from a deferred creation is honored so the overlay entry (and
+    /// the journal frame) keep referencing one stable object.
     fn materialize_pending(&self, path: &LogicalPath, pending: PendingWrite) -> Result<()> {
         let (storage_name, size, mode, atime_ns, mtime_ns) = {
             let guard = pending.data.read();
-            let (storage_name, size) = self.upper.write_new(&guard)?;
+            let (storage_name, size) = match &pending.storage_name {
+                Some(name) => {
+                    self.upper.write_named(name, &guard)?;
+                    (name.clone(), guard.len() as u64)
+                }
+                None => self.upper.write_new(&guard)?,
+            };
             (storage_name, size, pending.mode, pending.atime_ns, pending.mtime_ns)
         };
         let entry = OverlayEntry::File {
@@ -751,6 +814,17 @@ impl ViewEngine {
         Self::lookup_in(&view, path).ok_or_else(|| CensorFsError::not_found("path", path))
     }
 
+    /// Snapshot-cache generation for the FUSE adapter: the ticket's
+    /// name-mutation counter, or 0 for immutable (manifest-only) views.
+    pub fn directory_version(&self, view_id: ViewId) -> u64 {
+        self.views
+            .read()
+            .get(&view_id)
+            .and_then(|view| view.ticket.as_ref())
+            .map(|ticket| ticket.directory_version())
+            .unwrap_or(0)
+    }
+
     pub fn read_file(&self, view_id: ViewId, path: &LogicalPath) -> Result<Vec<u8>> {
         let view = self.context(view_id)?;
         let entry =
@@ -779,7 +853,34 @@ impl ViewEngine {
         }
         let data = self.read_file(view_id, path)?;
         match view.ticket {
-            Some(ticket) => ticket.open_handle(view_id, path.clone(), data, writable),
+            Some(ticket) => ticket.open_handle(
+                view_id,
+                path.clone(),
+                Arc::new(RwLock::new(data)),
+                writable,
+            ),
+            None => Ok(0),
+        }
+    }
+
+    /// Open a file without materializing its staged content. For a freshly
+    /// created file the handle shares the pending buffer, so the FUSE CREATE
+    /// hot path stays memory-only; the deferred materialization point
+    /// (read-back / fsync / freeze) is unchanged. Falls back to a normal
+    /// read-through open when nothing is staged.
+    pub fn open_created(&self, view_id: ViewId, path: LogicalPath, writable: bool) -> Result<u64> {
+        let view = self.context(view_id)?;
+        if writable && !view.handle.can_write {
+            return Err(CensorFsError::new(ErrorCode::ReadOnly, "view is read-only"));
+        }
+        match view.ticket {
+            Some(ticket) => {
+                let data = match ticket.staged_buffer(&path) {
+                    Some(buffer) => buffer,
+                    None => Arc::new(RwLock::new(self.read_file(view_id, &path)?)),
+                };
+                ticket.open_handle(view_id, path, data, writable)
+            }
             None => Ok(0),
         }
     }
@@ -1010,17 +1111,25 @@ impl ViewEngine {
         let atime_ns = Self::lookup_in(&view, &path)
             .map(|entry| entry.atime_ns)
             .unwrap_or_else(now_ns);
-        let (storage_name, size) = Self::new_upper_file(ticket, data)?;
+        // Deferred creation: reserve the object name, make the file visible
+        // via the overlay, and stage the content in memory. The upper object
+        // and the journal Upsert appear together at the next materialization
+        // point (read-back / fsync / freeze) — same durability rule as
+        // write-back data. create therefore costs only memory operations.
+        let storage_name = ticket.upper.reserve_name();
+        let size = data.len() as u64;
         let entry = OverlayEntry::File {
-            storage_name,
+            storage_name: storage_name.clone(),
             mode: mode & 0o777,
             atime_ns,
             mtime_ns: now_ns(),
             size,
         };
-        ticket.overlay.write().insert(path.clone(), entry.clone());
+        ticket.overlay.write().insert(path.clone(), entry);
+        ticket.bump_directory_version();
+        let buffer = Arc::new(RwLock::new(data.to_vec()));
         ticket.update_linked_buffers(&path, data);
-        ticket.append_delta(DeltaOp::Upsert, path, None, Some(entry))
+        ticket.stage_create(path, buffer, mode & 0o777, atime_ns, storage_name)
     }
 
     pub fn write_file(&self, view_id: ViewId, path: LogicalPath, data: &[u8]) -> Result<()> {
@@ -1143,6 +1252,7 @@ impl ViewEngine {
             .overlay
             .write()
             .insert(path.clone(), OverlayEntry::Deleted);
+        ticket.bump_directory_version();
         ticket.mark_unlinked(&path);
         ticket.append_delta(DeltaOp::Delete, path, None, Some(OverlayEntry::Deleted))
     }
@@ -1173,6 +1283,7 @@ impl ViewEngine {
             .overlay
             .write()
             .insert(path.clone(), OverlayEntry::Deleted);
+        ticket.bump_directory_version();
         ticket.append_delta(DeltaOp::Rmdir, path, None, Some(OverlayEntry::Deleted))
     }
 
@@ -1324,6 +1435,7 @@ impl ViewEngine {
             for (path, entry) in &changes {
                 overlay.insert(path.clone(), entry.clone());
             }
+            ticket.bump_directory_version();
         }
         ticket.discard_pending(&target);
         ticket.move_pending(&source, &target);
@@ -1387,6 +1499,7 @@ impl ViewEngine {
             size,
         };
         ticket.overlay.write().insert(target.clone(), entry.clone());
+        ticket.bump_directory_version();
         ticket.append_delta(DeltaOp::Upsert, target, None, Some(entry))
     }
 

@@ -10,7 +10,7 @@ use log::{info, warn};
 use nix::unistd::geteuid;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::fmt;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -150,16 +150,54 @@ impl<FS: Filesystem> Session<FS> {
             buffer.deref_mut(),
             std::mem::align_of::<abi::fuse_in_header>(),
         );
+        // Spin-poll window (`CENSORFS_FUSE_SPIN`, zero-timeout poll count,
+        // default 100 ≈ 50-100µs). After finishing a request the dispatch
+        // thread briefly polls the connection before falling back to a
+        // blocking read, so back-to-back request chains (create+flush,
+        // writeback streams, readdir paging) skip the kernel wake-up latency
+        // that otherwise dominates the per-round-trip cost (~100µs). When the
+        // window lapses the thread blocks as before, so an idle daemon burns
+        // no CPU.
+        let spin_polls: u32 = std::env::var("CENSORFS_FUSE_SPIN")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(100);
+        let trace_requests = std::env::var("CENSORFS_FUSE_TRACE").ok().as_deref() == Some("1");
         loop {
+            if spin_polls > 0 {
+                let mut poll_fd = libc::pollfd {
+                    fd: self.ch.as_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let mut left = spin_polls;
+                unsafe {
+                    while libc::poll(&mut poll_fd, 1, 0) == 0 {
+                        if left == 0 {
+                            break;
+                        }
+                        left -= 1;
+                        std::hint::spin_loop();
+                    }
+                }
+            }
             // Read the next request from the given channel to kernel driver
             // The kernel driver makes sure that we get exactly one request per read
             match self.ch.receive(buf) {
-                Ok(size) => match Request::new(self.ch.sender(), &buf[..size]) {
-                    // Dispatch request
-                    Some(req) => req.dispatch(self),
-                    // Quit loop on illegal request
-                    None => break,
-                },
+                Ok(size) => {
+                    let dispatch_start = if trace_requests { Some(std::time::Instant::now()) } else { None };
+                    match Request::new(self.ch.sender(), &buf[..size]) {
+                        // Dispatch request
+                        Some(req) => req.dispatch(self),
+                        // Quit loop on illegal request
+                        None => break,
+                    }
+                    if let Some(start) = dispatch_start {
+                        let elapsed = start.elapsed().as_secs_f64() * 1e6;
+                        let opcode = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                        eprintln!("fuse-dispatch opcode={} us={:.1}", opcode, elapsed);
+                    }
+                }
                 Err(err) => match err.raw_os_error() {
                     // Operation interrupted. Accordingly to FUSE, this is safe to retry
                     Some(ENOENT) => continue,
