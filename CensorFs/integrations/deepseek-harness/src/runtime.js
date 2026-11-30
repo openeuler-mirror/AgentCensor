@@ -908,6 +908,33 @@ const settled = await Promise.all(strategies.map((strategy) =>
         materialization,
         publishedAt: Date.now(),
       })
+      // publish 即落地：把 candidate 相对发布前 baseline 的变更导出到宿主
+      // workspace（Added/Changed 写出，Deleted 删除）。失败只降级为警告，
+      // 不回滚也不阻断 publish —— 分支侧已成功，导出是便利层。
+      if (this.config.publishExport !== false) {
+        try {
+          const exported = await this.cli.exportDiff({
+            generationId: result.receipt.new_generation,
+            diffFrom: state.expectedHead.generation_id,
+            out: this.config.workspaceRoot,
+          })
+          append(agent.session, 'variant-exported', {
+            runId,
+            variantId,
+            generationId: result.receipt.new_generation,
+            out: this.config.workspaceRoot,
+            files: exported.files,
+            bytes: exported.bytes,
+            deleted: exported.deleted,
+            deletedPaths: exported.deleted_paths,
+            exportedAt: Date.now(),
+          })
+        } catch (exportError) {
+          this.ctx.logger.warn(
+            `published ${variantId} but workspace export failed: ${errorText(exportError)}`,
+          )
+        }
+      }
       for (const loser of Object.values(state.variants)) {
         if (loser.variantId === variantId) continue
         if (loser.ticketId === undefined) continue

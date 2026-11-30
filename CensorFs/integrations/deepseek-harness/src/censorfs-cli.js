@@ -182,6 +182,15 @@ export class CensorFsCli {
     return this.invoke('candidate-view-open', ['--candidate', candidateId])
   }
 
+  // publish 落地：把 generation 相对 diffFrom 基线的变更导出到宿主目录
+  exportDiff({ generationId, diffFrom, out }) {
+    return this.invoke('export', [
+      '--generation', generationId,
+      '--diff-from', diffFrom,
+      '--out', out,
+    ])
+  }
+
   openGeneration(generationId) {
     return this.invoke('generation-view-open', ['--generation', generationId])
   }

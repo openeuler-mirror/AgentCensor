@@ -17,6 +17,9 @@
         # root 运行时直接执行的 mounter 二进制（自带 CAP_SYS_ADMIN）；非 root 走上面
         # 的 mounterCommand（通常 sudo 包装）。缺省回落到 mounterCommand。
         mounterBin: !!js 'process.env.CENSORFS_MOUNTER_BIN ?? undefined'
+        # publish 落地：发布成功后自动把 candidate 变更导出到该目录（默认 dsh 启动目录=workspace）
+        workspaceRoot: !!js 'process.env.DSH_CENSORFS_WORKSPACE_ROOT ?? process.cwd()'
+        publishExport: !!js 'process.env.CENSORFS_PUBLISH_EXPORT !== "0"'
 
         # === 配置键归属（两条探索路线不共享可调项）===
         # FUSE 轨（branch_explore）专属：childCommand / childArgs / provider / model / maxTokens / childEnv / previewProfiles
