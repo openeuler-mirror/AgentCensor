@@ -6,7 +6,7 @@ use crate::persist::Persistence;
 use crate::store::VersionStore;
 use crate::upper::UpperDirectory;
 use parking_lot::{Condvar, Mutex, RwLock};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -33,6 +33,17 @@ fn bg_flush_interval() -> Option<Duration> {
     (millis > 0).then(|| Duration::from_millis(millis))
 }
 
+/// Number of streaming workers per ticket (`CENSORFS_BG_FLUSH_WORKERS`,
+/// default 4): each worker streams one file per step, so concurrent files
+/// drain in parallel instead of queueing behind a single flusher thread.
+fn bg_flush_workers() -> usize {
+    std::env::var("CENSORFS_BG_FLUSH_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|workers| *workers > 0)
+        .unwrap_or(4)
+}
+
 /// Parallelism of the freeze-boundary object fsync sweep
 /// (`CENSORFS_SYNC_THREADS`, default min(8, available parallelism)): object
 /// files are independent, so their fsyncs overlap instead of queueing
@@ -49,51 +60,48 @@ fn sync_threads() -> usize {
         })
 }
 
-#[derive(Debug, Default)]
-struct PathLockState {
-    held: HashSet<LogicalPath>,
-}
-
+/// Gate separating data writes from path-structure changes.
+///
+/// Data writes (`write_handle`, `truncate_handle`) hold the shared side, so
+/// concurrent writes — to different files or to one file, whose handle buffer
+/// is separately locked — never contend here. Create/unlink/rename/mkdir take
+/// the exclusive side, which still excludes every concurrent write to the
+/// paths they touch.
+///
+/// The previous implementation kept a global `Mutex<HashSet<LogicalPath>>`
+/// and inserted/removed the written path on every write: two global
+/// acquisitions plus a hash, a clone and a condvar notify per write. Measured
+/// on this host, that parked writers ~2.5M times per 12s at 4K rand-write 8
+/// jobs and held aggregate throughput at ~120-220k IOPS; with this gate the
+/// same point reaches ~290k (see `docs/bench/report.md`).
 #[derive(Debug, Default)]
 struct PathLockTable {
-    state: Mutex<PathLockState>,
-    cv: Condvar,
+    gate: RwLock<()>,
+}
+
+/// The guard is held only for its `Drop`: the enum carries no data the
+/// write path reads, so the fields are intentionally unused.
+#[derive(Debug)]
+#[allow(dead_code)]
+enum PathGuardKind<'a> {
+    Shared(parking_lot::RwLockReadGuard<'a, ()>),
+    Exclusive(parking_lot::RwLockWriteGuard<'a, ()>),
 }
 
 #[derive(Debug)]
-struct PathGuard {
-    table: Arc<PathLockTable>,
-    paths: Vec<LogicalPath>,
+struct PathGuard<'a> {
+    _kind: PathGuardKind<'a>,
 }
 
 impl PathLockTable {
-    fn lock(self: &Arc<Self>, mut paths: Vec<LogicalPath>) -> PathGuard {
-        paths.sort();
-        paths.dedup();
-        let mut state = self.state.lock();
-        while paths.iter().any(|path| {
-            state.held.iter().any(|held| {
-                path == held || path.starts_with_dir(held) || held.starts_with_dir(path)
-            })
-        }) {
-            self.cv.wait(&mut state);
-        }
-        state.held.extend(paths.iter().cloned());
-        drop(state);
-        PathGuard {
-            table: Arc::clone(self),
-            paths,
-        }
+    /// Data-write guard (shared side).
+    fn shared(&self) -> PathGuard<'_> {
+        PathGuard { _kind: PathGuardKind::Shared(self.gate.read()) }
     }
-}
 
-impl Drop for PathGuard {
-    fn drop(&mut self) {
-        let mut state = self.table.state.lock();
-        for path in &self.paths {
-            state.held.remove(path);
-        }
-        self.table.cv.notify_all();
+    /// Structure-change guard (exclusive side).
+    fn exclusive(&self) -> PathGuard<'_> {
+        PathGuard { _kind: PathGuardKind::Exclusive(self.gate.write()) }
     }
 }
 
@@ -173,34 +181,186 @@ struct PendingWrite {
     flush: Option<FlushCursor>,
 }
 
-/// Streaming progress of the background flusher for one pending entry.
-/// `flushed_len` bytes of the buffer are already written to the storage
-/// object; the final synchronous materialization only
-/// writes the tail. `poisoned` disables streaming for the entry (an in-place
-/// write below the watermark or an IO error) so correctness never depends on
-/// the background thread — the fsync-time path rewrites the full object.
+/// Byte granularity of the per-entry dirty bitmap: coarse enough to keep the
+/// bitmap small (32KiB for a 1GiB file) and to keep streamed pwrites aligned;
+/// fine enough that a random 4KiB write only rewrites one granule.
+const DIRTY_GRANULE: usize = 4096;
+
+/// Streaming progress of the background flusher for one pending entry: the
+/// set of 4KiB granules whose latest buffer content is not yet in the storage
+/// object. This replaces a single sequential watermark, which poisoned the
+/// whole entry on any write below it and made every later fsync rewrite the
+/// full buffer (512MiB-1GiB on the sync tier). With a bitmap a random rewrite
+/// streams only the touched granules, and the synchronous materialization
+/// writes exactly the still-dirty ranges. `poisoned` disables streaming for
+/// the entry (an IO error or a shrinking buffer) so correctness never
+/// depends on the background thread — the fsync-time path rewrites the full
+/// object in that case.
 #[derive(Debug, Default, Clone)]
 struct FlushCursor {
-    flushed_len: usize,
+    dirty: Vec<u64>,
+    /// How many bytes the set bits stand for. The valve in `stage_pending`
+    /// uses this to decide when a path has accumulated enough unflushed data
+    /// to justify a materialization, so one 4KiB write no longer pays for an
+    /// object open, a `set_len` and a journal append.
+    dirty_bytes: usize,
+    /// Streaming frontier: `[stream_start, stream_end)` is the contiguous
+    /// span that may be written ahead of materialization. Only an append that
+    /// touches the frontier extends it, so a random rewrite never turns into
+    /// one pwrite per scattered granule; those stay dirty for the
+    /// materialization point instead.
+    stream_start: usize,
+    stream_end: usize,
     inflight: bool,
-    quiesce: bool,
     poisoned: bool,
 }
 
-/// One streamed range handed from the pending lock to the flusher thread.
+impl FlushCursor {
+    fn granule_end(bits: usize) -> usize {
+        bits.saturating_mul(DIRTY_GRANULE)
+    }
+
+    fn bits_for(size: usize) -> usize {
+        size.div_ceil(DIRTY_GRANULE)
+    }
+
+    fn grow_to(&mut self, bits: usize) {
+        let words = bits.div_ceil(64);
+        if self.dirty.len() < words {
+            self.dirty.resize(words, 0);
+        }
+    }
+
+    fn test(&self, bit: usize) -> bool {
+        self.dirty[bit / 64] & (1u64 << (bit % 64)) != 0
+    }
+
+    fn clear(&mut self, bit: usize) {
+        self.dirty[bit / 64] &= !(1u64 << (bit % 64));
+    }
+
+    /// Mark the granules covering `[from, to)` (raw, unclipped).
+    fn set_range(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let first = from / DIRTY_GRANULE;
+        let last = to.div_ceil(DIRTY_GRANULE); // exclusive
+        self.grow_to(last);
+        for bit in first..last {
+            let word = bit / 64;
+            let mask = 1u64 << (bit % 64);
+            if self.dirty[word] & mask == 0 {
+                self.dirty[word] |= mask;
+                self.dirty_bytes += DIRTY_GRANULE;
+            }
+        }
+    }
+
+    /// Mark a write range, clipped to the authoritative buffer length, and
+    /// extend the streamable frontier when the write appends to it.
+    fn mark(&mut self, size: usize, from: usize, to: usize) {
+        let to = to.min(size);
+        self.set_range(from, to);
+        if from <= self.stream_end && to > self.stream_end {
+            self.stream_end = to;
+        }
+    }
+
+    /// Clip the frontier and the bitmap after a length change (truncate).
+    fn clamp(&mut self, size: usize) {
+        let bits = Self::bits_for(size);
+        let words = bits.div_ceil(64);
+        if self.dirty.len() > words {
+            // Bytes past the new length are gone; they can never be written
+            // again, so they must not keep the valve open.
+            self.dirty.truncate(words);
+            self.dirty_bytes = self.dirty_bytes.min(size);
+        }
+        self.stream_end = self.stream_end.min(size);
+        self.stream_start = self.stream_start.min(self.stream_end);
+    }
+
+    /// Mark every byte of a fresh object (nothing of it is on disk yet).
+    fn mark_all(&mut self, size: usize) {
+        let bits = Self::bits_for(size);
+        self.grow_to(bits);
+        let words = bits / 64;
+        for word in 0..words {
+            self.dirty[word] = u64::MAX;
+        }
+        let rest = bits % 64;
+        if rest > 0 {
+            self.dirty[words] = (1u64 << rest) - 1;
+        }
+        self.dirty_bytes = size;
+        self.stream_start = 0;
+        self.stream_end = size;
+    }
+
+    /// Next contiguous span of at most `max_bytes` from the streaming
+    /// frontier, granule aligned, cleared from the bitmap. Returns `None` when
+    /// the frontier is drained; scattered dirty granules stay for the
+    /// materialization point, so a random workload never pays background
+    /// pwrites per granule.
+    fn take_stream(&mut self, max_bytes: usize) -> Option<(usize, usize)> {
+        let to = (self.stream_start + max_bytes).min(self.stream_end);
+        let to = to - (to - self.stream_start) % DIRTY_GRANULE;
+        if to <= self.stream_start {
+            return None;
+        }
+        let first = self.stream_start / DIRTY_GRANULE;
+        let last = to.div_ceil(DIRTY_GRANULE);
+        for bit in first..last {
+            self.clear(bit);
+        }
+        self.dirty_bytes = self.dirty_bytes.saturating_sub(to - self.stream_start);
+        Some((self.stream_start, to))
+    }
+
+    /// Every still-dirty range. Called only at a materialization point, which
+    /// must leave the object exactly equal to the buffer; the caller owns the
+    /// returned spans (the bitmap is cleared).
+    fn take_dirty(&mut self, size: usize) -> Vec<(usize, usize)> {
+        let bits = Self::bits_for(size);
+        self.grow_to(bits);
+        let mut runs = Vec::new();
+        let mut bit = 0usize;
+        while bit < bits {
+            if !self.test(bit) {
+                bit += 1;
+                continue;
+            }
+            let start = bit;
+            while bit < bits && self.test(bit) {
+                self.clear(bit);
+                bit += 1;
+            }
+            let from = Self::granule_end(start);
+            let to = Self::granule_end(bit).min(size);
+            self.dirty_bytes = self.dirty_bytes.saturating_sub(to - from);
+            runs.push((from, to));
+        }
+        runs
+    }
+}
+
+/// One streamed unit of work handed from the pending lock to a flusher
+/// worker: a bounded set of dirty ranges of one file.
 #[derive(Debug)]
 struct ChunkTask {
-    path: LogicalPath,
     buffer: Arc<RwLock<Vec<u8>>>,
     storage_name: String,
     from: usize,
     to: usize,
 }
 
-/// Upper bound of one streamed chunk; keeps the buffer read lock short so
-/// concurrent writers never stall behind a large memcpy. 8MiB per cycle
+/// Upper bound of one streamed unit; keeps the buffer read lock short so
+/// concurrent writers never stall behind a large memcpy. 8MiB per step
 /// (~20ms) keeps the streaming rate far above native ext4 writeback.
 const FLUSH_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+
 
 /// In-memory write-back state for one ticket. Data becomes an upper-layer
 /// object only at a materialization point (read-back, fsync, or the freeze
@@ -211,9 +371,16 @@ struct PendingState {
     bytes: usize,
 }
 
-/// Upper bound on buffered (not yet materialized) bytes per ticket; staging
-/// beyond this limit falls back to write-through for the current write.
+/// Upper bound on buffered (not yet materialized) bytes per ticket. Past it
+/// a write to a path whose unflushed tail reached [`MATERIALIZE_DIRTY_MIN`]
+/// is written through inside the FUSE `write` call.
 const PENDING_BYTES_LIMIT: usize = 256 * 1024 * 1024;
+
+/// How much unflushed data a path must accumulate before going over
+/// [`PENDING_BYTES_LIMIT`] triggers a write-through. Batching the dirty
+/// ranges of 1024 granules into one materialization turns the per-write cost
+/// (object open, `set_len`, journal append) into a per-4MiB cost.
+const MATERIALIZE_DIRTY_MIN: usize = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct TicketRuntime {
@@ -231,7 +398,7 @@ pub struct TicketRuntime {
     freeze_wait: Mutex<()>,
     freeze_cv: Condvar,
     path_locks: Arc<PathLockTable>,
-    handles: Mutex<HashMap<u64, OpenHandle>>,
+    handles: RwLock<HashMap<u64, OpenHandle>>,
     pending: Mutex<PendingState>,
     /// Paired with the `pending` lock: quiesce handshake between synchronous
     /// consumers (`take_pending`, `sync_private_state`) and in-flight chunks.
@@ -241,7 +408,7 @@ pub struct TicketRuntime {
     /// Stream interval; `None` (`CENSORFS_BG_FLUSH_MS=0`) disables the
     /// background flusher entirely.
     bg_flush: Option<Duration>,
-    flusher: Mutex<Option<std::thread::JoinHandle<()>>>,
+    flusher: Mutex<Vec<std::thread::JoinHandle<()>>>,
     next_handle: AtomicU64,
     directory_version: AtomicU64,
 }
@@ -268,12 +435,12 @@ impl TicketRuntime {
             freeze_wait: Mutex::new(()),
             freeze_cv: Condvar::new(),
             path_locks: Arc::new(PathLockTable::default()),
-            handles: Mutex::new(HashMap::new()),
+            handles: RwLock::new(HashMap::new()),
             pending: Mutex::new(PendingState::default()),
             flush_cv: Condvar::new(),
             flush_gate: AtomicBool::new(false),
             bg_flush: bg_flush_interval(),
-            flusher: Mutex::new(None),
+            flusher: Mutex::new(Vec::new()),
             next_handle: AtomicU64::new(1),
             directory_version: AtomicU64::new(0),
         })
@@ -315,7 +482,7 @@ impl TicketRuntime {
             ));
         }
         let handle = self.next_handle.fetch_add(1, Ordering::SeqCst);
-        let mut handles = self.handles.lock();
+        let mut handles = self.handles.write();
         // Linked handles of the same path share one buffer, mirroring the
         // previous replace_linked_data propagation semantics.
         let (data, loaded) = handles
@@ -344,7 +511,7 @@ impl TicketRuntime {
     fn release_handle(&self, handle: u64) -> Result<()> {
         let value = self
             .handles
-            .lock()
+            .write()
             .remove(&handle)
             .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
         if value.writable {
@@ -355,7 +522,7 @@ impl TicketRuntime {
     }
 
     fn release_view_handles(&self, view_id: ViewId) {
-        let mut handles = self.handles.lock();
+        let mut handles = self.handles.write();
         let ids: Vec<_> = handles
             .iter()
             .filter_map(|(id, handle)| (handle.view_id == view_id).then_some(*id))
@@ -369,7 +536,7 @@ impl TicketRuntime {
     }
 
     fn mark_unlinked(&self, path: &LogicalPath) {
-        let mut handles = self.handles.lock();
+        let mut handles = self.handles.write();
         for handle in handles.values_mut() {
             if &handle.path == path && handle.linked {
                 handle.linked = false;
@@ -381,7 +548,7 @@ impl TicketRuntime {
     }
 
     fn move_handles(&self, source: &LogicalPath, target: &LogicalPath) {
-        for handle in self.handles.lock().values_mut() {
+        for handle in self.handles.write().values_mut() {
             if &handle.path == source || handle.path.starts_with_dir(source) {
                 let suffix = &handle.path.as_bytes()[source.as_bytes().len()..];
                 let mut bytes = target.as_bytes().to_vec();
@@ -396,7 +563,7 @@ impl TicketRuntime {
     /// All linked handles of a path share one buffer (see [`OpenHandle::data`]),
     /// so writing through any one of them reaches every linked handle.
     fn update_linked_buffers(&self, path: &LogicalPath, data: &[u8]) {
-        let mut handles = self.handles.lock();
+        let mut handles = self.handles.write();
         if let Some(handle) = handles
             .values_mut()
             .find(|value| value.linked && value.path == *path)
@@ -411,42 +578,88 @@ impl TicketRuntime {
 
     /// Stage a linked write in memory. The buffer is shared with every
     /// linked handle of `path`, so later writes keep the staged data current.
-    /// A previously reserved creation name (see `stage_create`) survives the
-    /// restage so materialization keeps honoring the overlay entry.
-    fn stage_pending(
+    /// `dirty` is the buffer range the caller just wrote (`None` when only
+    /// the length changed, e.g. truncate); the background flusher streams
+    /// exactly those granules and the synchronous materialization writes
+    /// whatever is still dirty. A previously reserved or materialized object
+    /// name survives the restage, so a later write lands as an in-place range
+    /// write instead of a full object rewrite.
+    fn stage_pending<F>(
         &self,
         path: LogicalPath,
         data: Arc<RwLock<Vec<u8>>>,
-        mode: u32,
-        atime_ns: u64,
-        dirty_from: usize,
-    ) -> Result<()> {
-        let size = data.read().len();
+        size: usize,
+        meta: F,
+        dirty: Option<(usize, usize)>,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> (u32, u64),
+    {
         let write_through = {
             let mut state = self.pending.lock();
-            let (storage_name, flush) = match state.map.get(&path) {
+            // Take the old entry out and reuse its cursor: cloning the dirty
+            // bitmap on every 4KiB write copied 16KiB for a 512MiB file and
+            // capped random-write throughput at a few percent of memory speed.
+            let old = state.map.remove(&path);
+            let (storage_name, flush, mode, atime_ns) = match old {
                 Some(old) => {
-                    // Keep the background flusher's streaming progress across
-                    // a restage; a write that lands below the watermark (or a
-                    // full-buffer rewrite such as truncate) invalidates it.
-                    // A transient quiesce (rename/unlink race) resumes.
-                    let mut flush = old.flush.clone().unwrap_or_default();
-                    if dirty_from < flush.flushed_len {
-                        flush.poisoned = true;
+                    state.bytes -= old.size;
+                    let mut flush = old.flush.unwrap_or_default();
+                    flush.clamp(size);
+                    if let Some((from, to)) = dirty {
+                        flush.mark(size, from, to);
                     }
-                    flush.quiesce = false;
-                    (old.storage_name.clone(), Some(flush))
+                    // A staged entry keeps the mode/atime that chmod/utimens
+                    // patched onto it; re-reading the overlay would lose them.
+                    (old.storage_name, Some(flush), old.mode, old.atime_ns)
                 }
-                None => (None, Some(FlushCursor::default())),
+                None => {
+                    let mut flush = FlushCursor::default();
+                    if let Some((from, to)) = dirty {
+                        flush.mark(size, from, to);
+                    }
+                    // First staging of this path: it may still have
+                    // materialized into an upper object in an earlier round
+                    // (its content equals the buffer, so adopting that name
+                    // lets the next materialization write only the dirty
+                    // ranges). Both the overlay probe and the metadata
+                    // fallback are skipped by every later write, which reuses
+                    // the entry's mode/atime.
+                    let overlay_name = self.overlay.read().get(&path).and_then(|entry| {
+                        match entry {
+                            OverlayEntry::File { storage_name, .. } => {
+                                Some(storage_name.clone())
+                            }
+                            _ => None,
+                        }
+                    });
+                    let (mode, atime_ns) = meta();
+                    (overlay_name, Some(flush), mode, atime_ns)
+                }
             };
-            if let Some(old) = state
-                .map
-                .insert(path.clone(), PendingWrite { data, mode, atime_ns, mtime_ns: now_ns(), size, storage_name, flush })
-            {
-                state.bytes -= old.size;
-            }
+            let unflushed = flush.as_ref().map_or(0, |flush| flush.dirty_bytes);
+            state.map.insert(
+                path.clone(),
+                PendingWrite { data, mode, atime_ns, mtime_ns: now_ns(), size, storage_name, flush },
+            );
             state.bytes += size;
+            // Materializing a file whose own buffer already exceeds the limit
+            // frees nothing: the open handle still holds the same
+            // `Arc<RwLock<Vec<u8>>>`, and `take_pending` drops only the pending
+            // entry. Worse, every later write restaged a fresh cursor and
+            // rewrote the whole file — a truncate to 1GiB followed by 1MiB
+            // writes rewrote 1GiB per write and stalled the writer for
+            // minutes. Files that alone exceed the limit are streamed by the
+            // background flusher instead, whose cursor writes every byte once.
+            //
+            // Over the limit the entry is written through, but only once
+            // [`MATERIALIZE_DIRTY_MIN`] bytes are unflushed: the materialization
+            // then writes every accumulated range in one object open instead of
+            // one journal append, one `set_len` and one object open per 4KiB
+            // write. Below that threshold the bytes simply stay staged.
             state.bytes > PENDING_BYTES_LIMIT
+                && size <= PENDING_BYTES_LIMIT
+                && unflushed >= MATERIALIZE_DIRTY_MIN
         };
         if write_through {
             // Safety valve: flush the staged entry instead of buffering
@@ -483,7 +696,13 @@ impl TicketRuntime {
                 mtime_ns: now_ns(),
                 size,
                 storage_name: Some(storage_name),
-                flush: Some(FlushCursor::default()),
+                flush: Some({
+                    // A deferred creation starts from a fresh, empty object:
+                    // every buffered byte has to reach it exactly once.
+                    let mut flush = FlushCursor::default();
+                    flush.mark_all(size);
+                    flush
+                }),
             },
         ) {
             state.bytes -= old.size;
@@ -508,9 +727,9 @@ impl TicketRuntime {
         loop {
             match state.map.get_mut(path) {
                 Some(pending) if pending.flush.as_ref().is_some_and(|f| f.inflight) => {
-                    if let Some(flush) = pending.flush.as_mut() {
-                        flush.quiesce = true;
-                    }
+                    // The chunk's commit clears `inflight`; taken ranges are
+                    // already reflected in the bitmap, so a plain wait lets
+                    // the synchronous path take over.
                     self.flush_cv.wait(&mut state);
                 }
                 _ => break,
@@ -543,15 +762,10 @@ impl TicketRuntime {
             .cloned()
             .collect();
         for old in keys {
-            if let Some(mut value) = state.map.remove(&old) {
+            if let Some(value) = state.map.remove(&old) {
                 // The chunk commit looks entries up by storage name, so a
-                // rename mid-flight keeps its progress bookkeeping consistent;
-                // quiesce just makes the commit a no-op for this cycle.
-                if value.flush.as_ref().is_some_and(|f| f.inflight) {
-                    if let Some(flush) = value.flush.as_mut() {
-                        flush.quiesce = true;
-                    }
-                }
+                // rename mid-flight keeps its progress bookkeeping consistent
+                // (the renamed entry still owns the same object).
                 let suffix = &old.as_bytes()[source.as_bytes().len()..];
                 let mut bytes = target.as_bytes().to_vec();
                 bytes.extend_from_slice(suffix);
@@ -585,25 +799,40 @@ impl TicketRuntime {
     /// the overlay plus the delta journal (single Upsert frame). A reserved
     /// name from a deferred creation is honored so the overlay entry (and
     /// the journal frame) keep referencing one stable object.
-    fn materialize_pending(&self, path: &LogicalPath, pending: PendingWrite) -> Result<()> {
+    fn materialize_pending(&self, path: &LogicalPath, mut pending: PendingWrite) -> Result<()> {
         let (storage_name, size, mode, atime_ns, mtime_ns) = {
             let guard = pending.data.read();
-            // A clean streaming cursor means bytes [0..flushed_len] are
-            // already in the object file; writing only the
-            // tail keeps the physical write of every byte to exactly once.
-            let clean_stream = pending.flush.as_ref().is_some_and(|flush| {
-                !flush.poisoned && !flush.inflight && flush.flushed_len > 0
-            });
-            let (storage_name, size) = match &pending.storage_name {
+            let len = guard.len();
+            let (storage_name, size) = match pending.storage_name.clone() {
                 Some(name) => {
-                    if clean_stream {
-                        let flushed = pending.flush.as_ref().map(|f| f.flushed_len).unwrap_or(0);
-                        self.upper
-                            .write_named_at(name, flushed, &guard[flushed.min(guard.len())..])?;
+                    let poisoned = pending
+                        .flush
+                        .as_ref()
+                        .is_some_and(|flush| flush.poisoned);
+                    if poisoned {
+                        // The streamed object may hold stale or partial bytes;
+                        // a full rewrite restores the invariant that the
+                        // object equals the buffer.
+                        self.upper.write_named(&name, &guard)?;
                     } else {
-                        self.upper.write_named(name, &guard)?;
+                        // Only the dirty granules are missing from the object.
+                        // Copy them while the buffer is locked, then write every
+                        // range under a single object open: a batched
+                        // materialization of a random workload writes hundreds of
+                        // granules with one `open` instead of one per granule.
+                        let runs = match pending.flush.as_mut() {
+                            Some(flush) => flush.take_dirty(len),
+                            None => vec![(0, len)],
+                        };
+                        let total: usize = runs.iter().map(|(from, to)| to - from).sum();
+                        let mut payload = Vec::with_capacity(total);
+                        for (from, to) in &runs {
+                            payload.extend_from_slice(&guard[*from..*to]);
+                        }
+                        drop(guard);
+                        self.upper.write_runs(&name, &runs, &payload, len as u64)?;
                     }
-                    (name.clone(), guard.len() as u64)
+                    (name, len as u64)
                 }
                 None => self.upper.write_new(&guard)?,
             };
@@ -758,9 +987,6 @@ impl TicketRuntime {
             loop {
                 match state.map.get_mut(path) {
                     Some(pending) if pending.flush.as_ref().is_some_and(|f| f.inflight) => {
-                        if let Some(flush) = pending.flush.as_mut() {
-                            flush.quiesce = true;
-                        }
                         self.flush_cv.wait(&mut state);
                     }
                     _ => break,
@@ -827,127 +1053,113 @@ impl TicketRuntime {
             return;
         }
         let mut slot = self.flusher.lock();
-        if slot.is_some() {
+        if !slot.is_empty() {
             return;
         }
-        let weak = Arc::downgrade(self);
-        *slot = std::thread::Builder::new()
-            .name("censorfs-flush".into())
-            .spawn(move || {
-                while let Some(ticket) = weak.upgrade() {
-                    if !ticket.flush_cycle() {
-                        // No chunk advanced (nothing staged or already caught
-                        // up): idle until the next tick. While a backlog
-                        // exists the loop runs back-to-back so the disk
-                        // never idles between chunks.
-                        std::thread::sleep(ticket.bg_flush.unwrap_or_default());
+        for worker in 0..bg_flush_workers() {
+            let weak = Arc::downgrade(self);
+            let handle = std::thread::Builder::new()
+                .name(format!("censorfs-flush-{worker}"))
+                .spawn(move || {
+                    while let Some(ticket) = weak.upgrade() {
+                        if !ticket.flush_cycle() {
+                            // No dirty range advanced (nothing staged or
+                            // everything already streamed): idle until the
+                            // next tick. While a backlog exists the loop runs
+                            // back-to-back so the disk never idles between
+                            // chunks.
+                            std::thread::sleep(ticket.bg_flush.unwrap_or_default());
+                        }
+                        drop(ticket);
                     }
-                    drop(ticket);
-                }
-            })
-            .ok();
+                })
+                .ok();
+            if let Some(handle) = handle {
+                slot.push(handle);
+            }
+        }
     }
 
-    /// One streaming pass: snapshot chunk tasks under the pending lock,
-    /// execute the IO without any lock held, then commit the watermarks.
-    /// Returns whether any chunk advanced.
+    /// One streaming step: pick a single eligible entry under the pending
+    /// lock, take a bounded set of its dirty ranges, execute the IO without
+    /// holding any lock, then commit the progress. Each worker handles one
+    /// file per step, so several concurrently written files drain in
+    /// parallel. Returns whether the step succeeded.
     fn flush_cycle(self: &Arc<Self>) -> bool {
-        let tasks: Vec<ChunkTask> = {
+        let task: Option<ChunkTask> = {
             let mut state = self.pending.lock();
             if state.map.is_empty() || self.flush_gate.load(Ordering::SeqCst) {
                 return false;
             }
-            let mut tasks = Vec::new();
-            for (path, pending) in state.map.iter_mut() {
+            let mut picked = None;
+            for pending in state.map.values_mut() {
                 let Some(flush) = pending.flush.as_mut() else {
                     continue;
                 };
-                if flush.poisoned || flush.inflight || flush.quiesce {
+                if flush.inflight || flush.poisoned {
                     continue;
                 }
                 if pending.storage_name.is_none() {
-                    // Pure UUID allocation, no IO — safe under the lock.
+                    // Pure UUID allocation, no IO. The object starts empty, so
+                    // every buffered byte must be streamed exactly once.
                     pending.storage_name = Some(self.upper.reserve_name());
+                    flush.mark_all(pending.size);
                 }
-                if pending.size <= flush.flushed_len {
-                    continue;
-                }
-                flush.inflight = true;
-                let to = pending.size.min(flush.flushed_len + FLUSH_CHUNK_BYTES);
-                tasks.push(ChunkTask {
-                    path: path.clone(),
-                    buffer: Arc::clone(&pending.data),
-                    storage_name: pending.storage_name.clone().unwrap(),
-                    from: flush.flushed_len,
-                    to,
-                });
-            }
-            tasks
-        };
-        if tasks.is_empty() {
-            return false;
-        }
-        let mut results = Vec::with_capacity(tasks.len());
-        for task in tasks {
-            let chunk = task.buffer.read().get(task.from..task.to).map(Vec::from);
-            let outcome = match chunk {
-                Some(bytes) => self.upper.write_range(&task.storage_name, task.from, &bytes),
-                // The buffer shrank under us (truncate race): poison so the
-                // synchronous path rewrites the object from scratch.
-                None => Err(CensorFsError::bad_request("buffer shrank below cursor")),
-            };
-            results.push((task, outcome.is_ok()));
-        }
-        // Commit the watermarks before fsyncing: the cursor only asserts
-        // "bytes are in the object file" (page-cache coherent), never "bytes
-        // are durable" — crash safety never depends on the flusher, since a
-        // crash before the boundary discards the ticket. Committing early
-        // lets a concurrent per-file fsync's quiesce handshake proceed after
-        // at most one pwrite instead of waiting out a full fsync.
-        {
-            let mut state = self.pending.lock();
-            let mut advanced = false;
-            for (task, ok) in results.iter() {
-                let ok = *ok;
-                let Some(pending) = state
-                    .map
-                    .values_mut()
-                    .find(|pending| pending.storage_name.as_deref() == Some(task.storage_name.as_str()))
-                else {
+                let Some((from, to)) = flush.take_stream(FLUSH_CHUNK_BYTES) else {
                     continue;
                 };
+                flush.inflight = true;
+                picked = Some(ChunkTask {
+                    buffer: Arc::clone(&pending.data),
+                    storage_name: pending.storage_name.clone().unwrap(),
+                    from,
+                    to,
+                });
+                break;
+            }
+            picked
+        };
+        let Some(task) = task else {
+            return false;
+        };
+        let ok = match task.buffer.read().get(task.from..task.to).map(Vec::from) {
+            Some(bytes) => self
+                .upper
+                .write_range(&task.storage_name, task.from, &bytes)
+                .is_ok(),
+            // The buffer shrank under us (truncate race): poison so the
+            // synchronous path rewrites the object from scratch.
+            None => false,
+        };
+        // Commit before any durability step: the bitmap only asserts "bytes
+        // are in the object file" (page-cache coherent), never "bytes are
+        // durable" — crash safety never depends on the flusher, since a
+        // crash before the freeze boundary discards the ticket. Clearing
+        // `inflight` also releases a synchronous consumer waiting on this
+        // entry's chunk.
+        {
+            let mut state = self.pending.lock();
+            let pending = state
+                .map
+                .values_mut()
+                .find(|pending| pending.storage_name.as_deref() == Some(task.storage_name.as_str()));
+            if let Some(pending) = pending {
                 if let Some(flush) = pending.flush.as_mut() {
-                    if ok && !flush.quiesce && !flush.poisoned && flush.flushed_len == task.from && pending.size >= task.to {
-                        flush.flushed_len = task.to;
-                        advanced = true;
-                    } else if !ok {
+                    if ok {
+                        flush.stream_start = task.to;
+                    } else {
+                        // A partially written object cannot be trusted: the
+                        // next materialization rewrites it completely.
                         flush.poisoned = true;
                     }
                     flush.inflight = false;
                 }
             }
             self.flush_cv.notify_all();
-            if !advanced {
-                return false;
-            }
         }
-        // Per-object fsync: starts physical writes while the kernel is still
-        // delivering FUSE writeback pages (or while the write loop runs), so
-        // disk time overlaps with data arrival instead of serializing behind
-        // it at the fsync boundary. With 8MiB chunks the streaming rate
-        // matches the disk (~100MB/s); the boundary's sync_names only pays
-        // the tail. The fsync is for overlap, not durability.
-        let mut synced = Vec::new();
-        for (task, ok) in &results {
-            if *ok && !synced.contains(&task.storage_name) {
-                synced.push(task.storage_name.clone());
-            }
-        }
-        for name in synced {
-            let _ = self.upper.sync_one(&name);
-        }
-        true
+        ok
     }
+
 }
 
 #[derive(Debug, Clone)]
@@ -1087,50 +1299,73 @@ impl ViewEngine {
         false
     }
 
+    /// Metadata of a file without consulting the pending map: overlay first,
+    /// then the manifest. Only valid where no staged override can exist.
+    fn file_meta_quick(view: &ViewContext, path: &LogicalPath) -> Option<(u32, u64)> {
+        if let Some(ticket) = &view.ticket {
+            if let Some(entry) = ticket.overlay.read().get(path) {
+                return match entry {
+                    OverlayEntry::File { mode, atime_ns, .. } => Some((*mode, *atime_ns)),
+                    OverlayEntry::Directory { .. } | OverlayEntry::Deleted => None,
+                };
+            }
+        }
+        view.manifest.entries.get(path).map(|entry| (entry.mode, entry.atime_ns))
+    }
+
     fn lookup_in(view: &ViewContext, path: &LogicalPath) -> Option<ManifestEntry> {
         if let Some(ticket) = &view.ticket {
-            let overlay = ticket.overlay.read();
-            if Self::hidden_by_deleted_ancestor(&overlay, path) {
-                return None;
-            }
-            if let Some(entry) = overlay.get(path) {
-                return match entry {
-                    OverlayEntry::Deleted => None,
-                    OverlayEntry::Directory {
+            // Copy the scalar fields out of the overlay and drop the guard
+            // before touching the pending table. The write path takes the
+            // pending lock and then reads the overlay (`stage_pending`'s
+            // storage-name probe), so holding an overlay read lock across a
+            // pending lock would deadlock — this function is exactly such a
+            // path (`staged_file_meta`).
+            let hit = {
+                let overlay = ticket.overlay.read();
+                if Self::hidden_by_deleted_ancestor(&overlay, path) {
+                    return None;
+                }
+                match overlay.get(path) {
+                    Some(OverlayEntry::Deleted) => return None,
+                    Some(OverlayEntry::Directory {
                         mode,
                         atime_ns,
                         mtime_ns,
-                    } => Some(ManifestEntry {
-                        path: path.clone(),
-                        kind: EntryKind::Directory,
-                        mode: *mode,
-                        size: 0,
-                        atime_ns: *atime_ns,
-                        mtime_ns: *mtime_ns,
-                        object_id: None,
-                        content_digest: None,
-                    }),
-                    OverlayEntry::File {
+                    }) => Some((EntryKind::Directory, *mode, *atime_ns, *mtime_ns, 0)),
+                    Some(OverlayEntry::File {
                         mode,
                         atime_ns,
                         mtime_ns,
                         size,
                         ..
-                    } => {
-                        let (staged_mode, staged_atime, staged_mtime, staged_size) =
-                            TicketRuntime::staged_file_meta(&view.ticket, path, *mode, *atime_ns, *mtime_ns, *size);
-                        Some(ManifestEntry {
-                            path: path.clone(),
-                            kind: EntryKind::File,
-                            mode: staged_mode,
-                            size: staged_size,
-                            atime_ns: staged_atime,
-                            mtime_ns: staged_mtime,
-                            object_id: None,
-                            content_digest: None,
-                        })
-                    }
+                    }) => Some((EntryKind::File, *mode, *atime_ns, *mtime_ns, *size)),
+                    None => None,
+                }
+            };
+            if let Some((kind, mode, atime_ns, mtime_ns, size)) = hit {
+                let (mode, atime_ns, mtime_ns, size) = if kind == EntryKind::File {
+                    TicketRuntime::staged_file_meta(
+                        &view.ticket,
+                        path,
+                        mode,
+                        atime_ns,
+                        mtime_ns,
+                        size,
+                    )
+                } else {
+                    (mode, atime_ns, mtime_ns, size)
                 };
+                return Some(ManifestEntry {
+                    path: path.clone(),
+                    kind,
+                    mode,
+                    size,
+                    atime_ns,
+                    mtime_ns,
+                    object_id: None,
+                    content_digest: None,
+                });
             }
         }
         // A staged write on a file that only exists in the generation
@@ -1234,7 +1469,7 @@ impl ViewEngine {
             None => return Ok(()),
         };
         let unloaded = {
-            let handles = ticket.handles.lock();
+            let handles = ticket.handles.read();
             handles
                 .values()
                 .find(|handle| handle.linked && handle.path == *path)
@@ -1250,7 +1485,7 @@ impl ViewEngine {
             Some(buffer) => buffer.read().clone(),
             None => self.read_file(view_id, path)?,
         };
-        let mut handles = ticket.handles.lock();
+        let mut handles = ticket.handles.write();
         for handle in handles.values() {
             if handle.linked && handle.path == *path {
                 let mut buffer = handle.data.write();
@@ -1301,7 +1536,11 @@ impl ViewEngine {
         offset: u64,
         size: u32,
     ) -> Result<Vec<u8>> {
-        let guard = self.read_handle_guard(view_id, handle, path)?;
+        let guard = if handle == 0 {
+            self.read_path_guard(view_id, path)?
+        } else {
+            self.read_handle_guard(view_id, handle)?
+        };
         let mut out = Vec::new();
         guard.with_slice(offset, size, |slice| out.extend_from_slice(slice));
         Ok(out)
@@ -1310,38 +1549,56 @@ impl ViewEngine {
     /// Zero-copy read guard for the FUSE hot path: the reply borrows a slice
     /// either from the immutable cached object or from the live handle buffer
     /// under its lock, avoiding the intermediate `Vec` copy.
-    pub fn read_handle_guard(
-        &self,
-        view_id: ViewId,
-        handle: u64,
-        path: &LogicalPath,
-    ) -> Result<FileReadGuard> {
-        if handle == 0 {
-            let view = self.context(view_id)?;
-            let entry =
-                Self::lookup_in(&view, path).ok_or_else(|| CensorFsError::not_found("path", path))?;
-            if entry.kind != EntryKind::File {
-                return Err(CensorFsError::bad_request("path is not a regular file"));
-            }
-            return Ok(FileReadGuard::Shared(
-                self.store
-                    .read_object_shared(entry.object_id.unwrap(), entry.content_digest.unwrap())?,
-            ));
-        }
+    ///
+    /// One handle-map lookup per read: a loaded handle needs neither its
+    /// logical path nor the full-table scan of `ensure_loaded`, and the FUSE
+    /// read path is the hottest lock user of the engine.
+    pub fn read_handle_guard(&self, view_id: ViewId, handle: u64) -> Result<FileReadGuard> {
         let view = self.context(view_id)?;
         let ticket = view
             .ticket
             .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
+        let (data, loaded, path) = {
+            let handles = ticket.handles.read();
+            let value = handles
+                .get(&handle)
+                .filter(|value| value.view_id == view_id)
+                .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
+            (Arc::clone(&value.data), value.loaded, value.path.clone())
+        };
+        if loaded {
+            return Ok(FileReadGuard::Live(data));
+        }
+        self.ensure_loaded(view_id, &path)?;
+        // Re-read the entry: a concurrent unlink may have detached the buffer
+        // while it was being loaded.
         let data = {
-            let handles = ticket.handles.lock();
+            let handles = ticket.handles.read();
             handles
                 .get(&handle)
                 .filter(|value| value.view_id == view_id)
                 .map(|value| Arc::clone(&value.data))
                 .ok_or_else(|| CensorFsError::not_found("file handle", handle))?
         };
-        self.ensure_loaded(view_id, path)?;
         Ok(FileReadGuard::Live(data))
+    }
+
+    /// Read guard for a path without a file handle (the kernel does not always
+    /// pass one). Materializes a staged write through the normal read path.
+    pub fn read_path_guard(&self, view_id: ViewId, path: &LogicalPath) -> Result<FileReadGuard> {
+        let view = self.context(view_id)?;
+        let entry =
+            Self::lookup_in(&view, path).ok_or_else(|| CensorFsError::not_found("path", path))?;
+        if entry.kind != EntryKind::File {
+            return Err(CensorFsError::bad_request("path is not a regular file"));
+        }
+        if view.ticket.is_some() {
+            return Ok(FileReadGuard::Shared(Arc::new(self.read_file(view_id, path)?)));
+        }
+        Ok(FileReadGuard::Shared(
+            self.store
+                .read_object_shared(entry.object_id.unwrap(), entry.content_digest.unwrap())?,
+        ))
     }
 
     pub fn write_handle(
@@ -1356,63 +1613,69 @@ impl ViewEngine {
             .ticket
             .as_ref()
             .ok_or_else(|| CensorFsError::new(ErrorCode::ReadOnly, "view is read-only"))?;
-        let path = {
-            let handles = ticket.handles.lock();
-            handles
-                .get(&handle)
-                .filter(|value| value.view_id == view_id)
-                .map(|value| value.path.clone())
-                .ok_or_else(|| CensorFsError::not_found("file handle", handle))?
-        };
         // A lazily-opened handle must observe the file's previous content
         // before a write can extend or patch it; fill the shared buffer
-        // before taking the mutation/path locks (no lock re-entrance).
-        self.ensure_loaded(view_id, &path)?;
-        let _mutation = ticket.mutation()?;
-        let _paths = ticket.path_locks.lock(vec![path.clone()]);
-        // Grab only the handle metadata under the global handles lock; the
-        // buffer write and the overlay/pending lookups below run without it
-        // so concurrent writes to other files do not serialize here.
-        let (buffer, file_path, linked, writable) = {
-            let handles = ticket.handles.lock();
-            let file = handles
+        // before taking the mutation/path locks (no lock re-entrance). A
+        // handle that is already loaded skips that second table scan entirely.
+        // One handle-table lookup per write: the shared `RwLock` is on a hot
+        // cache line, so the second acquisition this path used to make cost
+        // more than the clone it saved.
+        let (buffer, file_path, linked, writable, loaded) = {
+            let handles = ticket.handles.read();
+            let value = handles
                 .get(&handle)
                 .filter(|value| value.view_id == view_id)
                 .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
             (
-                Arc::clone(&file.data),
-                file.path.clone(),
-                file.linked,
-                file.writable,
+                Arc::clone(&value.data),
+                value.path.clone(),
+                value.linked,
+                value.writable,
+                value.loaded,
             )
         };
+        if !loaded {
+            self.ensure_loaded(view_id, &file_path)?;
+        }
         if !writable {
             return Err(CensorFsError::new(
                 ErrorCode::AccessDenied,
                 "file handle is read-only",
             ));
         }
+        let _mutation = ticket.mutation()?;
+        let _paths = ticket.path_locks.shared();
         let start = usize::try_from(offset)
             .map_err(|_| CensorFsError::bad_request("write offset is too large"))?;
         let end = start
             .checked_add(data.len())
             .ok_or_else(|| CensorFsError::bad_request("write range overflows"))?;
-        {
+        let size = {
             let mut contents = buffer.write();
             if contents.len() < end {
                 contents.resize(end, 0);
             }
             contents[start..end].copy_from_slice(data);
-        }
-        let (mode, atime_ns) = Self::lookup_in(&view, &file_path)
-            .map(|entry| (entry.mode, entry.atime_ns))
-            .unwrap_or((0o644, now_ns()));
+            // Read the length while the write lock is already held instead of
+            // re-acquiring the buffer lock inside `stage_pending`.
+            contents.len()
+        };
         if linked {
             // Write-back: stage in memory; the object is materialized at a
             // read-back, fsync, or the freeze boundary (`sync_private_state`).
-            // `start` marks the dirty lower bound so the background flusher
-            // can keep streaming the untouched prefix.
-            ticket.stage_pending(path, buffer, mode, atime_ns, start)?;
+            // The written range is the only dirty range: the flusher streams
+            // it and an fsync writes back just that span at its offset.
+            // The metadata fallback is lazy: a path that is already staged
+            // keeps the mode/atime of its entry, so the overlay probe runs
+            // once per path rather than once per write.
+            let meta_path = file_path.clone();
+            ticket.stage_pending(
+                file_path,
+                buffer,
+                size,
+                || Self::file_meta_quick(&view, &meta_path).unwrap_or((0o644, now_ns())),
+                Some((start, end)),
+            )?;
         }
         Ok(data.len() as u32)
     }
@@ -1423,25 +1686,8 @@ impl ViewEngine {
             .ticket
             .as_ref()
             .ok_or_else(|| CensorFsError::new(ErrorCode::ReadOnly, "view is read-only"))?;
-        let path = {
-            let handles = ticket.handles.lock();
-            handles
-                .get(&handle)
-                .filter(|value| value.view_id == view_id)
-                .map(|value| value.path.clone())
-                .ok_or_else(|| CensorFsError::not_found("file handle", handle))?
-        };
-        let size = usize::try_from(size)
-            .map_err(|_| CensorFsError::bad_request("file size exceeds address space"))?;
-        // Shrinking/growing must observe previous content for lazily-opened
-        // handles; fill the shared buffer before the mutation/path locks.
-        self.ensure_loaded(view_id, &path)?;
-        let _mutation = ticket.mutation()?;
-        let _paths = ticket.path_locks.lock(vec![path.clone()]);
-        // Same critical-section discipline as `write_handle`: only fetch the
-        // handle metadata under the global lock.
-        let (buffer, file_path, linked, writable) = {
-            let handles = ticket.handles.lock();
+        let (buffer, file_path, linked, writable, loaded) = {
+            let handles = ticket.handles.read();
             let file = handles
                 .get(&handle)
                 .filter(|value| value.view_id == view_id)
@@ -1451,22 +1697,44 @@ impl ViewEngine {
                 file.path.clone(),
                 file.linked,
                 file.writable,
+                file.loaded,
             )
         };
+        let size = usize::try_from(size)
+            .map_err(|_| CensorFsError::bad_request("file size exceeds address space"))?;
+        // Shrinking/growing must observe previous content for lazily-opened
+        // handles; fill the shared buffer before the mutation/path locks.
+        if !loaded {
+            self.ensure_loaded(view_id, &file_path)?;
+        }
         if !writable {
             return Err(CensorFsError::new(
                 ErrorCode::AccessDenied,
                 "file handle is read-only",
             ));
         }
-        buffer.write().resize(size, 0);
-        let (mode, atime_ns) = Self::lookup_in(&view, &file_path)
-            .map(|entry| (entry.mode, entry.atime_ns))
-            .unwrap_or((0o644, now_ns()));
+        let _mutation = ticket.mutation()?;
+        let _paths = ticket.path_locks.shared();
+        let size = {
+            buffer.write().resize(size, 0);
+            size
+        };
         if linked {
-            // Truncate invalidates the whole logical layout relative to any
-            // streamed prefix: fall back to a full synchronous rewrite.
-            ticket.stage_pending(path, buffer, mode, atime_ns, 0)?;
+            // Truncate only changes the length: bytes below the new size are
+            // unchanged and a grow is zero-filled by `set_len` at
+            // materialization, so no range is marked dirty.
+            let meta_path = file_path.clone();
+            ticket.stage_pending(
+                file_path,
+                buffer,
+                size,
+                || {
+                    Self::lookup_in(&view, &meta_path)
+                        .map(|entry| (entry.mode, entry.atime_ns))
+                        .unwrap_or((0o644, now_ns()))
+                },
+                None,
+            )?;
         }
         Ok(())
     }
@@ -1515,7 +1783,7 @@ impl ViewEngine {
         }
         let ticket = view.ticket.as_ref().unwrap();
         let _mutation = ticket.mutation()?;
-        let _paths = ticket.path_locks.lock(vec![path.clone()]);
+        let _paths = ticket.path_locks.exclusive();
         Self::require_parent(&view, &path)?;
         if exclusive && Self::lookup_in(&view, &path).is_some() {
             return Err(CensorFsError::new(
@@ -1581,7 +1849,7 @@ impl ViewEngine {
         }
         let ticket = view.ticket.as_ref().unwrap();
         let _mutation = ticket.mutation()?;
-        let _paths = ticket.path_locks.lock(vec![path.clone()]);
+        let _paths = ticket.path_locks.exclusive();
         Self::require_parent(&view, &path)?;
         if Self::lookup_in(&view, &path).is_some() {
             return Err(CensorFsError::new(
@@ -1661,7 +1929,7 @@ impl ViewEngine {
         }
         let ticket = view.ticket.as_ref().unwrap();
         let _mutation = ticket.mutation()?;
-        let _paths = ticket.path_locks.lock(vec![path.clone()]);
+        let _paths = ticket.path_locks.exclusive();
         let existing =
             Self::lookup_in(&view, &path).ok_or_else(|| CensorFsError::not_found("path", &path))?;
         if existing.kind != EntryKind::File {
@@ -1690,7 +1958,7 @@ impl ViewEngine {
         }
         let ticket = view.ticket.as_ref().unwrap();
         let _mutation = ticket.mutation()?;
-        let _paths = ticket.path_locks.lock(vec![path.clone()]);
+        let _paths = ticket.path_locks.exclusive();
         let existing =
             Self::lookup_in(&view, &path).ok_or_else(|| CensorFsError::not_found("path", &path))?;
         if existing.kind != EntryKind::Directory {
@@ -1779,7 +2047,7 @@ impl ViewEngine {
         }
         let ticket = view.ticket.as_ref().unwrap();
         let _mutation = ticket.mutation()?;
-        let _paths = ticket.path_locks.lock(vec![source.clone(), target.clone()]);
+        let _paths = ticket.path_locks.exclusive();
         Self::require_parent(&view, &target)?;
         let tree = Self::merged_tree(&view);
         let source_entry = tree
@@ -1903,7 +2171,7 @@ impl ViewEngine {
         }
         let ticket = view.ticket.as_ref().unwrap();
         let _mutation = ticket.mutation()?;
-        let _paths = ticket.path_locks.lock(vec![source.clone(), target.clone()]);
+        let _paths = ticket.path_locks.exclusive();
         Self::require_parent(&view, &target)?;
         let source_entry = Self::lookup_in(&view, &source)
             .ok_or_else(|| CensorFsError::not_found("path", &source))?;
@@ -1941,7 +2209,7 @@ impl ViewEngine {
         }
         let ticket = view.ticket.as_ref().unwrap();
         let _mutation = ticket.mutation()?;
-        let _paths = ticket.path_locks.lock(vec![path.clone()]);
+        let _paths = ticket.path_locks.exclusive();
         let entry =
             Self::lookup_in(&view, &path).ok_or_else(|| CensorFsError::not_found("path", &path))?;
         let updated = match ticket.overlay.read().get(&path).cloned() {
@@ -2000,7 +2268,7 @@ impl ViewEngine {
         }
         let ticket = view.ticket.as_ref().unwrap();
         let _mutation = ticket.mutation()?;
-        let _paths = ticket.path_locks.lock(vec![path.clone()]);
+        let _paths = ticket.path_locks.exclusive();
         let entry =
             Self::lookup_in(&view, &path).ok_or_else(|| CensorFsError::not_found("path", &path))?;
         let updated = match ticket.overlay.read().get(&path).cloned() {
