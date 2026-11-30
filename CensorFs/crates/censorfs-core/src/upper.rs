@@ -192,6 +192,70 @@ impl UpperDirectory {
         Ok(())
     }
 
+    /// Parallel variant of [`Self::sync_names`]: each object is an
+    /// independent file, so the freeze boundary flushes them concurrently
+    /// instead of queueing N serial device waits. The directory fsync runs
+    /// once after all objects complete (ordering hygiene; a crash before the
+    /// boundary discards the ticket, so no strict ordering is required).
+    pub fn sync_names_parallel<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+        max_threads: usize,
+    ) -> Result<()> {
+        let names: Vec<&str> = names.into_iter().collect();
+        let threads = max_threads.max(1).min(names.len().max(1));
+        if threads <= 1 {
+            return self.sync_names(names);
+        }
+        let chunk = names.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = names
+                .chunks(chunk)
+                .map(|group| {
+                    scope.spawn(move || -> Result<()> {
+                        for name in group {
+                            #[cfg(target_os = "linux")]
+                            self.open_child(name, false)?.sync_all()?;
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                Self::validate_name(name)?;
+                                OpenOptions::new()
+                                    .read(true)
+                                    .write(true)
+                                    .open(self.path.join(name))?
+                                    .sync_all()?;
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            let mut first_error = None;
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        first_error.get_or_insert(error);
+                    }
+                    Err(_) => {
+                        first_error.get_or_insert(CensorFsError::new(
+                            ErrorCode::IoError,
+                            "object sync worker panicked",
+                        ));
+                    }
+                }
+            }
+            match first_error {
+                Some(error) => Err(error),
+                None => {
+                    #[cfg(target_os = "linux")]
+                    self.directory.sync_all()?;
+                    Ok(())
+                }
+            }
+        })
+    }
+
     fn validate_name(name: &str) -> Result<()> {
         if name.len() != 32 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(CensorFsError::corrupt(

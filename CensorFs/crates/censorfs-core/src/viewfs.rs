@@ -8,6 +8,7 @@ use crate::upper::UpperDirectory;
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -30,6 +31,22 @@ fn bg_flush_interval() -> Option<Duration> {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(20);
     (millis > 0).then(|| Duration::from_millis(millis))
+}
+
+/// Parallelism of the freeze-boundary object fsync sweep
+/// (`CENSORFS_SYNC_THREADS`, default min(8, available parallelism)): object
+/// files are independent, so their fsyncs overlap instead of queueing
+/// serial device waits behind each other.
+fn sync_threads() -> usize {
+    std::env::var("CENSORFS_SYNC_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|threads| *threads > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|value| value.get().min(8))
+                .unwrap_or(8)
+        })
 }
 
 #[derive(Debug, Default)]
@@ -204,7 +221,10 @@ pub struct TicketRuntime {
     pub overlay: RwLock<BTreeMap<LogicalPath, OverlayEntry>>,
     upper: UpperDirectory,
     delta_path: PathBuf,
-    delta_file: Mutex<File>,
+    /// Buffered journal writer: frame appends become memcpy under the lock
+    /// (meta-create hot path) instead of a syscall per frame; durability is
+    /// unchanged because the flush+fsync happens at the freeze boundary.
+    delta_file: Mutex<BufWriter<File>>,
     delta_seq: AtomicU64,
     inflight: AtomicU64,
     writable_handles: AtomicU64,
@@ -233,9 +253,9 @@ impl TicketRuntime {
         if !delta_path.exists() {
             File::create(&delta_path)?.sync_all()?;
         }
-        let delta_file = OpenOptions::new()
-            .append(true)
-            .open(&delta_path)?;
+        let delta_file = BufWriter::new(
+            OpenOptions::new().append(true).open(&delta_path)?,
+        );
         Ok(Self {
             meta: RwLock::new(meta),
             overlay: RwLock::new(BTreeMap::new()),
@@ -409,19 +429,10 @@ impl TicketRuntime {
                     // Keep the background flusher's streaming progress across
                     // a restage; a write that lands below the watermark (or a
                     // full-buffer rewrite such as truncate) invalidates it.
-                    // A transient quiesce (rename/unlink race) resumes. A
-                    // chunk still in flight may have already snapshotted the
-                    // older buffer while its watermark commits after this
-                    // restage — the committed range cannot be trusted to
-                    // match this buffer state, so poison conservatively and
-                    // let the synchronous path rewrite the object in full.
+                    // A transient quiesce (rename/unlink race) resumes.
                     let mut flush = old.flush.clone().unwrap_or_default();
-                    if flush.inflight || dirty_from < flush.flushed_len {
+                    if dirty_from < flush.flushed_len {
                         flush.poisoned = true;
-                    } else {
-                        // No chunk in flight: a clean append above the
-                        // watermark resumes streaming.
-                        flush.poisoned = false;
                     }
                     flush.quiesce = false;
                     (old.storage_name.clone(), Some(flush))
@@ -698,17 +709,78 @@ impl TicketRuntime {
         let result = self.materialize_all_pending();
         self.flush_gate.store(false, Ordering::SeqCst);
         result?;
-        let overlay = self.overlay.read();
-        self.upper
-            .sync_names(overlay.values().filter_map(|entry| match entry {
-                OverlayEntry::File { storage_name, .. } => Some(storage_name.as_str()),
+        let names: Vec<String> = {
+            let overlay = self.overlay.read();
+            overlay
+                .values()
+                .filter_map(|entry| match entry {
+                    OverlayEntry::File { storage_name, .. } => Some(storage_name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Object fsyncs and the delta journal are independent files and a
+        // crash before the boundary discards the ticket anyway, so they
+        // flush concurrently; the directory sync (ordering hygiene) still
+        // runs after all objects inside `sync_names_parallel`.
+        std::thread::scope(|scope| {
+            let delta = scope.spawn(|| -> Result<()> {
+                let mut writer = self.delta_file.lock();
+                writer.flush()?;
+                drop(writer);
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.delta_path)?
+                    .sync_all()?;
+                Ok(())
+            });
+            let objects = self.upper.sync_names_parallel(names.iter().map(String::as_str), sync_threads());
+            let delta = match delta.join() {
+                Ok(result) => result,
+                Err(_) => Err(CensorFsError::new(ErrorCode::IoError, "delta sync panicked")),
+            };
+            objects?;
+            delta
+        })
+    }
+
+    /// Per-file fsync (the FUSE fsync op): drain this entry's in-flight
+    /// chunk, materialize only this path's staged write and fsync only its
+    /// object. Without a staged write the already-materialized object (if
+    /// any) is fsynced directly. The delta journal and directory entry are
+    /// covered at the freeze boundary — the ticket's durability point — so
+    /// a per-file fsync stays well above the required crash semantics
+    /// (a crash discards the unfrozen ticket regardless).
+    pub fn sync_file(&self, path: &LogicalPath) -> Result<()> {
+        let pending = {
+            let mut state = self.pending.lock();
+            loop {
+                match state.map.get_mut(path) {
+                    Some(pending) if pending.flush.as_ref().is_some_and(|f| f.inflight) => {
+                        if let Some(flush) = pending.flush.as_mut() {
+                            flush.quiesce = true;
+                        }
+                        self.flush_cv.wait(&mut state);
+                    }
+                    _ => break,
+                }
+            }
+            state.map.remove(path).inspect(|p| state.bytes -= p.size)
+        };
+        if let Some(pending) = pending {
+            self.materialize_pending(path, pending)?;
+        }
+        let storage_name = {
+            let overlay = self.overlay.read();
+            match overlay.get(path) {
+                Some(OverlayEntry::File { storage_name, .. }) => Some(storage_name.clone()),
                 _ => None,
-            }))?;
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.delta_path)?
-            .sync_all()?;
+            }
+        };
+        if let Some(name) = storage_name {
+            self.upper.sync_one(&name)?;
+        }
         Ok(())
     }
 
@@ -763,11 +835,13 @@ impl TicketRuntime {
             .name("censorfs-flush".into())
             .spawn(move || {
                 while let Some(ticket) = weak.upgrade() {
-                    std::thread::sleep(ticket.bg_flush.unwrap_or_default());
-                    if ticket.flush_gate.load(Ordering::SeqCst) {
-                        continue;
+                    if !ticket.flush_cycle() {
+                        // No chunk advanced (nothing staged or already caught
+                        // up): idle until the next tick. While a backlog
+                        // exists the loop runs back-to-back so the disk
+                        // never idles between chunks.
+                        std::thread::sleep(ticket.bg_flush.unwrap_or_default());
                     }
-                    ticket.flush_cycle();
                     drop(ticket);
                 }
             })
@@ -776,11 +850,12 @@ impl TicketRuntime {
 
     /// One streaming pass: snapshot chunk tasks under the pending lock,
     /// execute the IO without any lock held, then commit the watermarks.
-    fn flush_cycle(self: &Arc<Self>) {
+    /// Returns whether any chunk advanced.
+    fn flush_cycle(self: &Arc<Self>) -> bool {
         let tasks: Vec<ChunkTask> = {
             let mut state = self.pending.lock();
             if state.map.is_empty() || self.flush_gate.load(Ordering::SeqCst) {
-                return;
+                return false;
             }
             let mut tasks = Vec::new();
             for (path, pending) in state.map.iter_mut() {
@@ -810,7 +885,7 @@ impl TicketRuntime {
             tasks
         };
         if tasks.is_empty() {
-            return;
+            return false;
         }
         let mut results = Vec::with_capacity(tasks.len());
         for task in tasks {
@@ -823,13 +898,45 @@ impl TicketRuntime {
             };
             results.push((task, outcome.is_ok()));
         }
-        // Per-cycle fsync: starts physical writes while the kernel is still
+        // Commit the watermarks before fsyncing: the cursor only asserts
+        // "bytes are in the object file" (page-cache coherent), never "bytes
+        // are durable" — crash safety never depends on the flusher, since a
+        // crash before the boundary discards the ticket. Committing early
+        // lets a concurrent per-file fsync's quiesce handshake proceed after
+        // at most one pwrite instead of waiting out a full fsync.
+        {
+            let mut state = self.pending.lock();
+            let mut advanced = false;
+            for (task, ok) in results.iter() {
+                let ok = *ok;
+                let Some(pending) = state
+                    .map
+                    .values_mut()
+                    .find(|pending| pending.storage_name.as_deref() == Some(task.storage_name.as_str()))
+                else {
+                    continue;
+                };
+                if let Some(flush) = pending.flush.as_mut() {
+                    if ok && !flush.quiesce && !flush.poisoned && flush.flushed_len == task.from && pending.size >= task.to {
+                        flush.flushed_len = task.to;
+                        advanced = true;
+                    } else if !ok {
+                        flush.poisoned = true;
+                    }
+                    flush.inflight = false;
+                }
+            }
+            self.flush_cv.notify_all();
+            if !advanced {
+                return false;
+            }
+        }
+        // Per-object fsync: starts physical writes while the kernel is still
         // delivering FUSE writeback pages (or while the write loop runs), so
         // disk time overlaps with data arrival instead of serializing behind
         // it at the fsync boundary. With 8MiB chunks the streaming rate
         // matches the disk (~100MB/s); the boundary's sync_names only pays
-        // the tail. A crash before the boundary discards the ticket, so the
-        // fsync is for overlap, not durability.
+        // the tail. The fsync is for overlap, not durability.
         let mut synced = Vec::new();
         for (task, ok) in &results {
             if *ok && !synced.contains(&task.storage_name) {
@@ -839,30 +946,7 @@ impl TicketRuntime {
         for name in synced {
             let _ = self.upper.sync_one(&name);
         }
-        let mut state = self.pending.lock();
-        for (task, ok) in results {
-            let Some(pending) = state
-                .map
-                .values_mut()
-                .find(|pending| pending.storage_name.as_deref() == Some(task.storage_name.as_str()))
-            else {
-                continue;
-            };
-            if let Some(flush) = pending.flush.as_mut() {
-                if ok
-                    && !flush.quiesce
-                    && !flush.poisoned
-                    && flush.flushed_len == task.from
-                    && pending.size >= task.to
-                {
-                    flush.flushed_len = task.to;
-                } else if !ok {
-                    flush.poisoned = true;
-                }
-                flush.inflight = false;
-            }
-        }
-        self.flush_cv.notify_all();
+        true
     }
 }
 
@@ -1959,10 +2043,13 @@ impl ViewEngine {
         ticket.append_delta(DeltaOp::Metadata, path, None, Some(updated))
     }
 
-    pub fn fsync(&self, view_id: ViewId) -> Result<()> {
+    /// FUSE fsync op: scope the sync to the single requested file (drain its
+    /// in-flight chunk, materialize its staged write, fsync its object). The
+    /// whole-ticket sweep stays at the freeze boundary.
+    pub fn fsync(&self, view_id: ViewId, path: &LogicalPath) -> Result<()> {
         let view = self.context(view_id)?;
         if let Some(ticket) = view.ticket {
-            ticket.sync_private_state()?;
+            ticket.sync_file(path)?;
         }
         Ok(())
     }
