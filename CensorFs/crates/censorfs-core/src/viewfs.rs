@@ -81,6 +81,38 @@ impl Drop for MutationGuard<'_> {
     }
 }
 
+/// Borrowing view over a readable file's bytes for zero-copy replies.
+#[derive(Debug)]
+pub enum FileReadGuard {
+    /// Immutable content-addressed object (shared cache buffer).
+    Shared(Arc<Vec<u8>>),
+    /// Live handle buffer of a writable ticket view (locked on read).
+    Live(Arc<RwLock<Vec<u8>>>),
+}
+
+impl FileReadGuard {
+    /// Invoke `sink` with the requested byte range, clamped to the buffer.
+    pub fn with_slice<R>(&self, offset: u64, size: u32, sink: impl FnOnce(&[u8]) -> R) -> R {
+        match self {
+            Self::Shared(data) => {
+                let (start, end) = clamp_range(offset, size, data.len());
+                sink(&data[start..end])
+            }
+            Self::Live(data) => {
+                let buffer = data.read();
+                let (start, end) = clamp_range(offset, size, buffer.len());
+                sink(&buffer[start..end])
+            }
+        }
+    }
+}
+
+fn clamp_range(offset: u64, size: u32, len: usize) -> (usize, usize) {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX).min(len);
+    let end = start.saturating_add(size as usize).min(len);
+    (start, end)
+}
+
 #[derive(Debug)]
 struct OpenHandle {
     view_id: ViewId,
@@ -760,27 +792,46 @@ impl ViewEngine {
         offset: u64,
         size: u32,
     ) -> Result<Vec<u8>> {
+        let guard = self.read_handle_guard(view_id, handle, path)?;
+        let mut out = Vec::new();
+        guard.with_slice(offset, size, |slice| out.extend_from_slice(slice));
+        Ok(out)
+    }
+
+    /// Zero-copy read guard for the FUSE hot path: the reply borrows a slice
+    /// either from the immutable cached object or from the live handle buffer
+    /// under its lock, avoiding the intermediate `Vec` copy.
+    pub fn read_handle_guard(
+        &self,
+        view_id: ViewId,
+        handle: u64,
+        path: &LogicalPath,
+    ) -> Result<FileReadGuard> {
         if handle == 0 {
-            let data = self.read_file(view_id, path)?;
-            let start = usize::try_from(offset)
-                .unwrap_or(usize::MAX)
-                .min(data.len());
-            return Ok(data[start..start.saturating_add(size as usize).min(data.len())].to_vec());
+            let view = self.context(view_id)?;
+            let entry =
+                Self::lookup_in(&view, path).ok_or_else(|| CensorFsError::not_found("path", path))?;
+            if entry.kind != EntryKind::File {
+                return Err(CensorFsError::bad_request("path is not a regular file"));
+            }
+            return Ok(FileReadGuard::Shared(
+                self.store
+                    .read_object_shared(entry.object_id.unwrap(), entry.content_digest.unwrap())?,
+            ));
         }
         let view = self.context(view_id)?;
         let ticket = view
             .ticket
             .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
-        let handles = ticket.handles.lock();
-        let file = handles
-            .get(&handle)
-            .filter(|value| value.view_id == view_id)
-            .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(file.data.read().len());
-        let buffer = file.data.read();
-        Ok(buffer[start..start.saturating_add(size as usize).min(buffer.len())].to_vec())
+        let data = {
+            let handles = ticket.handles.lock();
+            handles
+                .get(&handle)
+                .filter(|value| value.view_id == view_id)
+                .map(|value| Arc::clone(&value.data))
+                .ok_or_else(|| CensorFsError::not_found("file handle", handle))?
+        };
+        Ok(FileReadGuard::Live(data))
     }
 
     pub fn write_handle(
@@ -805,35 +856,43 @@ impl ViewEngine {
         };
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.lock(vec![path.clone()]);
-        let (buffer, linked, mode, atime_ns) = {
-            let mut handles = ticket.handles.lock();
+        // Grab only the handle metadata under the global handles lock; the
+        // buffer write and the overlay/pending lookups below run without it
+        // so concurrent writes to other files do not serialize here.
+        let (buffer, file_path, linked, writable) = {
+            let handles = ticket.handles.lock();
             let file = handles
-                .get_mut(&handle)
+                .get(&handle)
                 .filter(|value| value.view_id == view_id)
                 .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
-            if !file.writable {
-                return Err(CensorFsError::new(
-                    ErrorCode::AccessDenied,
-                    "file handle is read-only",
-                ));
-            }
-            let start = usize::try_from(offset)
-                .map_err(|_| CensorFsError::bad_request("write offset is too large"))?;
-            let end = start
-                .checked_add(data.len())
-                .ok_or_else(|| CensorFsError::bad_request("write range overflows"))?;
-            {
-                let mut contents = file.data.write();
-                if contents.len() < end {
-                    contents.resize(end, 0);
-                }
-                contents[start..end].copy_from_slice(data);
-            }
-            let (mode, atime_ns) = Self::lookup_in(&view, &file.path)
-                .map(|entry| (entry.mode, entry.atime_ns))
-                .unwrap_or((0o644, now_ns()));
-            (Arc::clone(&file.data), file.linked, mode, atime_ns)
+            (
+                Arc::clone(&file.data),
+                file.path.clone(),
+                file.linked,
+                file.writable,
+            )
         };
+        if !writable {
+            return Err(CensorFsError::new(
+                ErrorCode::AccessDenied,
+                "file handle is read-only",
+            ));
+        }
+        let start = usize::try_from(offset)
+            .map_err(|_| CensorFsError::bad_request("write offset is too large"))?;
+        let end = start
+            .checked_add(data.len())
+            .ok_or_else(|| CensorFsError::bad_request("write range overflows"))?;
+        {
+            let mut contents = buffer.write();
+            if contents.len() < end {
+                contents.resize(end, 0);
+            }
+            contents[start..end].copy_from_slice(data);
+        }
+        let (mode, atime_ns) = Self::lookup_in(&view, &file_path)
+            .map(|entry| (entry.mode, entry.atime_ns))
+            .unwrap_or((0o644, now_ns()));
         if linked {
             // Write-back: stage in memory; the object is materialized at a
             // read-back, fsync, or the freeze boundary (`sync_private_state`).
@@ -860,24 +919,31 @@ impl ViewEngine {
             .map_err(|_| CensorFsError::bad_request("file size exceeds address space"))?;
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.lock(vec![path.clone()]);
-        let (buffer, linked, mode, atime_ns) = {
-            let mut handles = ticket.handles.lock();
+        // Same critical-section discipline as `write_handle`: only fetch the
+        // handle metadata under the global lock.
+        let (buffer, file_path, linked, writable) = {
+            let handles = ticket.handles.lock();
             let file = handles
-                .get_mut(&handle)
+                .get(&handle)
                 .filter(|value| value.view_id == view_id)
                 .ok_or_else(|| CensorFsError::not_found("file handle", handle))?;
-            if !file.writable {
-                return Err(CensorFsError::new(
-                    ErrorCode::AccessDenied,
-                    "file handle is read-only",
-                ));
-            }
-            file.data.write().resize(size, 0);
-            let (mode, atime_ns) = Self::lookup_in(&view, &file.path)
-                .map(|entry| (entry.mode, entry.atime_ns))
-                .unwrap_or((0o644, now_ns()));
-            (Arc::clone(&file.data), file.linked, mode, atime_ns)
+            (
+                Arc::clone(&file.data),
+                file.path.clone(),
+                file.linked,
+                file.writable,
+            )
         };
+        if !writable {
+            return Err(CensorFsError::new(
+                ErrorCode::AccessDenied,
+                "file handle is read-only",
+            ));
+        }
+        buffer.write().resize(size, 0);
+        let (mode, atime_ns) = Self::lookup_in(&view, &file_path)
+            .map(|entry| (entry.mode, entry.atime_ns))
+            .unwrap_or((0o644, now_ns()));
         if linked {
             ticket.stage_pending(path, buffer, mode, atime_ns)?;
         }
@@ -1022,13 +1088,15 @@ impl ViewEngine {
         }
         let mut prefix = directory.as_bytes().to_vec();
         prefix.push(b'/');
-        // Range starts at `directory` itself: all descendants sort directly
-        // after it in lexicographic order. The prefix is compared as raw
-        // bytes because `LogicalPath::new` rejects trailing slashes.
-        for (path, _) in entries.range(directory.clone()..) {
-            if path == directory {
-                continue;
-            }
+        // Range starts at `directory/` — NOT at `directory` itself. Sibling
+        // names that extend the prefix with a byte below '/' (e.g. directory
+        // `bench-meta`, sibling `bench-meta-t1`: '-' 0x2D < '/' 0x2F) sort
+        // between `directory` and `directory/...`, so starting at
+        // `directory` and breaking on the first non-prefixed key would stop
+        // before ever reaching the real children. From the `directory/` lower
+        // bound the whole descendant block is contiguous, so breaking on the
+        // first non-prefixed key is safe.
+        for (path, _) in entries.range(LogicalPath::subtree_prefix(directory)..) {
             if !path.as_bytes().starts_with(&prefix) {
                 break;
             }

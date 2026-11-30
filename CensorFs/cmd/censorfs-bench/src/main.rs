@@ -29,9 +29,15 @@ struct Arguments {
     /// Sequential transfer size in MiB
     #[arg(long, default_value_t = 256)]
     seq_size_mib: u64,
+    /// Sequential write/read block size in KiB
+    #[arg(long, default_value_t = 1024)]
+    seq_block_kib: u64,
     /// Random-I/O area size in MiB (per thread)
     #[arg(long, default_value_t = 64)]
     rand_size_mib: u64,
+    /// Random-I/O block size in KiB (offsets are block-aligned)
+    #[arg(long, default_value_t = 4)]
+    rand_block_kib: u64,
     /// Number of files for metadata workloads (per thread)
     #[arg(long, default_value_t = 1000)]
     meta_count: usize,
@@ -116,22 +122,26 @@ fn rand_file(target: &std::path::Path, thread: usize) -> std::path::PathBuf {
     }
 }
 
-fn rand_offsets(size_mib: u64) -> Vec<usize> {
+/// Deterministic, block-aligned random offsets. Op count scales down for
+/// larger blocks so total bytes transferred stay bounded:
+/// `iterations = min(16384, max(256, area / block * 4))`.
+fn rand_offsets(size_mib: u64, block: usize) -> Vec<usize> {
     let area = (size_mib as usize).max(1) * 1024 * 1024;
-    let iterations = 16_384usize;
+    let blocks = (area / block.max(1)).max(1);
+    let iterations = 16_384usize.min((blocks * 4).max(256));
     (0..iterations)
-        .map(|index| (random_seeded(index as u64) as usize) % area)
+        .map(|index| ((random_seeded(index as u64) as usize) % blocks) * block)
         .collect()
 }
 
-fn run_seq(target: &std::path::Path, size_mib: u64) -> (f64, f64) {
+fn run_seq(target: &std::path::Path, size_mib: u64, block_bytes: usize) -> (f64, f64) {
     let path = target.join("bench-seq.dat");
-    let block = vec![0xA5u8; 1024 * 1024];
-    let blocks = (size_mib as usize).max(1);
+    let block = vec![0xA5u8; block_bytes];
+    let blocks = ((size_mib as usize).max(1) * 1024 * 1024) / block_bytes.max(1);
 
     let start = Instant::now();
     let file = File::create(&path).expect("create seq file");
-    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+    let mut writer = BufWriter::with_capacity(block_bytes, file);
     for block_data in std::iter::repeat(&block).take(blocks) {
         writer.write_all(block_data).expect("seq write");
     }
@@ -142,7 +152,7 @@ fn run_seq(target: &std::path::Path, size_mib: u64) -> (f64, f64) {
 
     let start = Instant::now();
     let mut file = File::open(&path).expect("open seq file");
-    let mut sink = vec![0u8; 1024 * 1024];
+    let mut sink = vec![0u8; block_bytes];
     let mut total = 0usize;
     loop {
         let read = file.read(&mut sink).expect("seq read");
@@ -153,7 +163,7 @@ fn run_seq(target: &std::path::Path, size_mib: u64) -> (f64, f64) {
     }
     let read_seconds = start.elapsed().as_secs_f64();
     let _ = fs::remove_file(&path);
-    assert_eq!(total, blocks * 1024 * 1024, "seq read byte count mismatch");
+    assert_eq!(total, blocks * block_bytes, "seq read byte count mismatch");
     (
         size_mib as f64 / write_seconds,
         size_mib as f64 / read_seconds,
@@ -161,10 +171,10 @@ fn run_seq(target: &std::path::Path, size_mib: u64) -> (f64, f64) {
 }
 
 /// Write phase of the random workload for one thread (own file, own offsets).
-fn run_rand_write(target: &std::path::Path, size_mib: u64, thread: usize) -> Samples {
+fn run_rand_write(target: &std::path::Path, size_mib: u64, block_bytes: usize, thread: usize) -> Samples {
     let path = rand_file(target, thread);
     let area = (size_mib as usize).max(1) * 1024 * 1024;
-    let offsets = rand_offsets(size_mib);
+    let offsets = rand_offsets(size_mib, block_bytes);
 
     let mut file = OpenOptions::new()
         .read(true)
@@ -175,7 +185,7 @@ fn run_rand_write(target: &std::path::Path, size_mib: u64, thread: usize) -> Sam
         .expect("create rand file");
     file.set_len(area as u64).expect("resize rand file");
 
-    let block = [0u8; 4096];
+    let block = vec![0u8; block_bytes];
     let mut samples = Samples::new(offsets.len());
     for &offset in &offsets {
         let start = Instant::now();
@@ -188,11 +198,11 @@ fn run_rand_write(target: &std::path::Path, size_mib: u64, thread: usize) -> Sam
 }
 
 /// Read phase of the random workload for one thread (same deterministic offsets).
-fn run_rand_read(target: &std::path::Path, size_mib: u64, thread: usize) -> Samples {
+fn run_rand_read(target: &std::path::Path, size_mib: u64, block_bytes: usize, thread: usize) -> Samples {
     let path = rand_file(target, thread);
-    let offsets = rand_offsets(size_mib);
+    let offsets = rand_offsets(size_mib, block_bytes);
     let mut file = File::open(&path).expect("open rand file");
-    let mut block = [0u8; 4096];
+    let mut block = vec![0u8; block_bytes];
     let mut samples = Samples::new(offsets.len());
     for &offset in &offsets {
         let start = Instant::now();
@@ -209,13 +219,14 @@ fn run_rand_read(target: &std::path::Path, size_mib: u64, thread: usize) -> Samp
 fn run_rand_threaded(
     target: &std::path::Path,
     size_mib: u64,
+    block_bytes: usize,
     threads: usize,
 ) -> (Samples, Samples, f64, f64) {
     let threads = threads.max(1);
     let start = Instant::now();
     let writes: Vec<Samples> = std::thread::scope(|scope| {
         (0..threads)
-            .map(|id| scope.spawn(move || run_rand_write(target, size_mib, id)))
+            .map(|id| scope.spawn(move || run_rand_write(target, size_mib, block_bytes, id)))
             .collect::<Vec<_>>()
             .into_iter()
             .map(|handle| handle.join().expect("rand write worker"))
@@ -226,7 +237,7 @@ fn run_rand_threaded(
     let start = Instant::now();
     let reads: Vec<Samples> = std::thread::scope(|scope| {
         (0..threads)
-            .map(|id| scope.spawn(move || run_rand_read(target, size_mib, id)))
+            .map(|id| scope.spawn(move || run_rand_read(target, size_mib, block_bytes, id)))
             .collect::<Vec<_>>()
             .into_iter()
             .map(|handle| handle.join().expect("rand read worker"))
@@ -361,6 +372,7 @@ fn record(
     report: Option<Report>,
     threads: usize,
     size_mib: u64,
+    block_kib: u64,
 ) {
     json_rows.push(serde_json_free::Row {
         workload: name.to_string(),
@@ -371,6 +383,7 @@ fn record(
         p99_ns: report.map(|r| r.p99_ns).unwrap_or(0),
         threads,
         size_mib,
+        block_kib,
     });
     if let Some(report) = report {
         rows.push(Row {
@@ -404,19 +417,19 @@ fn main() {
     let run_meta_enabled = run_all || arguments.workload == "meta";
 
     if run_seq_enabled {
-        let (write_mibs, read_mibs) = run_seq(&arguments.target, arguments.seq_size_mib);
-        record(&mut rows, &mut json_rows, "seq-write", "MB/s", format!("{write_mibs:.1}"), None, 1, arguments.seq_size_mib);
-        record(&mut rows, &mut json_rows, "seq-read", "MB/s", format!("{read_mibs:.1}"), None, 1, arguments.seq_size_mib);
+        let (write_mibs, read_mibs) = run_seq(&arguments.target, arguments.seq_size_mib, arguments.seq_block_kib as usize * 1024);
+        record(&mut rows, &mut json_rows, "seq-write", "MB/s", format!("{write_mibs:.1}"), None, 1, arguments.seq_size_mib, arguments.seq_block_kib);
+        record(&mut rows, &mut json_rows, "seq-read", "MB/s", format!("{read_mibs:.1}"), None, 1, arguments.seq_size_mib, arguments.seq_block_kib);
     }
     if run_rand_enabled {
         let (writes, reads, wall_write, wall_read) =
-            run_rand_threaded(&arguments.target, arguments.rand_size_mib, arguments.threads);
+            run_rand_threaded(&arguments.target, arguments.rand_size_mib, arguments.rand_block_kib as usize * 1024, arguments.threads);
         let write_report = writes.report();
         let read_report = reads.report();
         let write_iops = write_report.count as f64 / wall_write.max(1e-9);
         let read_iops = read_report.count as f64 / wall_read.max(1e-9);
-        record(&mut rows, &mut json_rows, "rand-write", "IOPS", format!("{write_iops:.0}"), Some(write_report), arguments.threads, arguments.rand_size_mib);
-        record(&mut rows, &mut json_rows, "rand-read", "IOPS", format!("{read_iops:.0}"), Some(read_report), arguments.threads, arguments.rand_size_mib);
+        record(&mut rows, &mut json_rows, "rand-write", "IOPS", format!("{write_iops:.0}"), Some(write_report), arguments.threads, arguments.rand_size_mib, arguments.rand_block_kib);
+        record(&mut rows, &mut json_rows, "rand-read", "IOPS", format!("{read_iops:.0}"), Some(read_report), arguments.threads, arguments.rand_size_mib, arguments.rand_block_kib);
     }
     if run_meta_enabled {
         let (creates, stats, readdir, unlinks, walls) =
@@ -434,6 +447,7 @@ fn main() {
                 Some(report),
                 arguments.threads,
                 arguments.meta_count as u64,
+                0,
             );
         }
     }
@@ -442,24 +456,31 @@ fn main() {
 }
 
 /// Full sweep matrix; always emits JSON with dimension fields.
+/// seq: size {1,8,32,128} MiB x block {64K,1M}; rand: block {4,64,1024} KiB
+/// x threads {1,8} (8 MiB/thread to stay under the 256 MiB pending limit);
+/// meta: threads {1,2,4,8}.
 fn run_sweep(arguments: &Arguments) {
     let mut json_rows: Vec<serde_json_free::Row> = Vec::new();
 
     for size in [1u64, 8, 32, 128] {
-        let (write_mibs, read_mibs) = run_seq(&arguments.target, size);
-        record(&mut Vec::new(), &mut json_rows, "seq-write", "MB/s", format!("{write_mibs:.1}"), None, 1, size);
-        record(&mut Vec::new(), &mut json_rows, "seq-read", "MB/s", format!("{read_mibs:.1}"), None, 1, size);
+        for block_kib in [64u64, 1024] {
+            let (write_mibs, read_mibs) = run_seq(&arguments.target, size, block_kib as usize * 1024);
+            record(&mut Vec::new(), &mut json_rows, "seq-write", "MB/s", format!("{write_mibs:.1}"), None, 1, size, block_kib);
+            record(&mut Vec::new(), &mut json_rows, "seq-read", "MB/s", format!("{read_mibs:.1}"), None, 1, size, block_kib);
+        }
     }
 
-    for threads in [1usize, 2, 4, 8] {
-        let (writes, reads, wall_write, wall_read) =
-            run_rand_threaded(&arguments.target, 64, threads);
-        let write_report = writes.report();
-        let read_report = reads.report();
-        let write_iops = write_report.count as f64 / wall_write.max(1e-9);
-        let read_iops = read_report.count as f64 / wall_read.max(1e-9);
-        record(&mut Vec::new(), &mut json_rows, "rand-write", "IOPS", format!("{write_iops:.0}"), Some(write_report), threads, 64);
-        record(&mut Vec::new(), &mut json_rows, "rand-read", "IOPS", format!("{read_iops:.0}"), Some(read_report), threads, 64);
+    for block_kib in [4u64, 64, 1024] {
+        for threads in [1usize, 8] {
+            let (writes, reads, wall_write, wall_read) =
+                run_rand_threaded(&arguments.target, 8, block_kib as usize * 1024, threads);
+            let write_report = writes.report();
+            let read_report = reads.report();
+            let write_iops = write_report.count as f64 / wall_write.max(1e-9);
+            let read_iops = read_report.count as f64 / wall_read.max(1e-9);
+            record(&mut Vec::new(), &mut json_rows, "rand-write", "IOPS", format!("{write_iops:.0}"), Some(write_report), threads, 8, block_kib);
+            record(&mut Vec::new(), &mut json_rows, "rand-read", "IOPS", format!("{read_iops:.0}"), Some(read_report), threads, 8, block_kib);
+        }
     }
 
     for threads in [1usize, 2, 4, 8] {
@@ -469,7 +490,7 @@ fn run_sweep(arguments: &Arguments) {
         let reports = [creates.report(), stats.report(), readdir.report(), unlinks.report()];
         for ((name, report), wall) in names.iter().zip(reports).zip(walls) {
             let qps = report.count as f64 / wall.max(1e-9);
-            record(&mut Vec::new(), &mut json_rows, name, "QPS", format!("{qps:.0}"), Some(report), threads, 1000);
+            record(&mut Vec::new(), &mut json_rows, name, "QPS", format!("{qps:.0}"), Some(report), threads, 1000, 0);
         }
     }
 
@@ -482,9 +503,9 @@ fn emit(as_json: &bool, rows: Vec<Row>, json_rows: Vec<serde_json_free::Row>) {
         for (index, row) in json_rows.iter().enumerate() {
             let comma = if index + 1 == json_rows.len() { "" } else { "," };
             println!(
-                "  {{\"name\":\"{}\",\"value\":\"{}\",\"count\":{},\"mean_ns\":{},\"p50_ns\":{},\"p99_ns\":{},\"threads\":{},\"size_mib\":{}}}{comma}",
-                row.workload, row.value, row.count, row.mean_ns, row.p50_ns, row.p99_ns, row.threads, row.size_mib
-            );
+            "  {{\"name\":\"{}\",\"value\":\"{}\",\"count\":{},\"mean_ns\":{},\"p50_ns\":{},\"p99_ns\":{},\"threads\":{},\"size_mib\":{},\"block_kib\":{}}}{comma}",
+            row.workload, row.value, row.count, row.mean_ns, row.p50_ns, row.p99_ns, row.threads, row.size_mib, row.block_kib
+        );
         }
         println!("]");
     } else {
@@ -512,5 +533,6 @@ mod serde_json_free {
         pub p99_ns: u128,
         pub threads: usize,
         pub size_mib: u64,
+        pub block_kib: u64,
     }
 }

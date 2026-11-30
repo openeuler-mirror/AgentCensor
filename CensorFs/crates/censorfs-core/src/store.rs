@@ -99,9 +99,19 @@ impl VersionStore {
     }
 
     pub fn read_object(&self, object_id: ObjectId, expected: Digest) -> Result<Vec<u8>> {
+        Ok((*self.read_object_shared(object_id, expected)?).clone())
+    }
+
+    /// Cache-friendly variant of [`Self::read_object`] that hands out the
+    /// shared buffer without copying; callers must treat it as immutable.
+    pub fn read_object_shared(
+        &self,
+        object_id: ObjectId,
+        expected: Digest,
+    ) -> Result<Arc<Vec<u8>>> {
         let key = (object_id, expected);
         if let Some(cached) = self.cache.lock().get(key) {
-            return Ok((*cached).clone());
+            return Ok(cached);
         }
         let record: ObjectRecord = self
             .persist
@@ -116,7 +126,7 @@ impl VersionStore {
         }
         let shared = Arc::new(record.data);
         self.cache.lock().insert(key, Arc::clone(&shared));
-        Ok((*shared).clone())
+        Ok(shared)
     }
 
     pub fn validate_object(&self, object_id: ObjectId) -> Result<()> {
