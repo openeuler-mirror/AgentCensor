@@ -76,3 +76,24 @@ impl ReplySender for ChannelSender {
         }
     }
 }
+
+/// Reply channel of a request: either the plain `/dev/fuse` file or the ring
+/// entry the request was copied into.
+#[derive(Clone, Debug)]
+pub enum SessionChannel {
+    /// Standard FUSE channel (`writev`).
+    Fuse(ChannelSender),
+    /// FUSE-over-io_uring entry.
+    #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+    Uring(crate::uring::UringReplySender),
+}
+
+impl ReplySender for SessionChannel {
+    fn send(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
+        match self {
+            SessionChannel::Fuse(ch) => ch.send(bufs),
+            #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+            SessionChannel::Uring(entry) => entry.send(bufs),
+        }
+    }
+}

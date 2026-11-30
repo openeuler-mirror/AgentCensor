@@ -44,11 +44,16 @@ pub struct FuseViewAdapter {
     /// directory_version at build time; entries are rebuilt when the version
     /// moves so listings never go stale after create/unlink/rename.
     snapshot_cache: Mutex<HashMap<u64, (u64, Arc<Vec<(u64, FileType, String)>>)>>,
+    /// View owner, fixed for the lifetime of the mount: `attr` is on the
+    /// lookup/getattr hot path and must not re-lock the engine view registry.
+    owner_uid: u32,
+    owner_gid: u32,
 }
 
 impl FuseViewAdapter {
     pub fn new(engine: Arc<ViewEngine>, view_id: ViewId) -> crate::Result<Self> {
-        let writable = engine.view(view_id)?.can_write;
+        let view = engine.view(view_id)?;
+        let writable = view.can_write;
         let root = LogicalPath::root();
         Ok(Self {
             engine,
@@ -59,6 +64,8 @@ impl FuseViewAdapter {
             directories: Mutex::new(HashMap::new()),
             next_directory: AtomicU64::new(1),
             snapshot_cache: Mutex::new(HashMap::new()),
+            owner_uid: view.owner_uid,
+            owner_gid: view.owner_gid,
         })
     }
 
@@ -135,16 +142,8 @@ impl FuseViewAdapter {
             } else {
                 1
             },
-            uid: self
-                .engine
-                .view(self.view_id)
-                .map(|view| view.owner_uid)
-                .unwrap_or(0),
-            gid: self
-                .engine
-                .view(self.view_id)
-                .map(|view| view.owner_gid)
-                .unwrap_or(0),
+            uid: self.owner_uid,
+            gid: self.owner_gid,
             rdev: 0,
             blksize: 4096,
             flags: 0,
@@ -158,11 +157,7 @@ impl FuseViewAdapter {
         &self,
         inode: u64,
     ) -> crate::Result<Arc<Vec<(u64, FileType, String)>>> {
-        let version = self
-            .engine
-            .view(self.view_id)
-            .map(|_| self.engine.directory_version(self.view_id))
-            .unwrap_or(0);
+        let version = self.engine.directory_version(self.view_id);
         if let Some((cached_version, snapshot)) = self.snapshot_cache.lock().get(&inode) {
             if *cached_version == version {
                 return Ok(Arc::clone(snapshot));
@@ -249,11 +244,48 @@ fn max_write_bytes() -> Option<usize> {
         .filter(|bytes| *bytes > 0)
 }
 
+/// Whether the daemon should ask for FUSE-over-io_uring
+/// (`CENSORFS_FUSE_URING`; off unless set, `1` enables).
+///
+/// Off by default because the K2 matrix still shows a 4KiB random-read
+/// regression at eight threads. Asking is safe even when the kernel does not
+/// offer the capability: the request then fails and the session keeps using
+/// `/dev/fuse`.
+fn fuse_uring_enabled() -> bool {
+    std::env::var("CENSORFS_FUSE_URING")
+        .map(|value| value.trim() != "0")
+        .unwrap_or(false)
+}
+
+/// Path of the module parameter that gates FUSE-over-io_uring (root-only write).
+const FUSE_ENABLE_URING: &str = "/sys/module/fuse/parameters/enable_uring";
+
+/// `enable_uring` is a global module parameter that only root can flip, so the
+/// daemon never writes it; it just tells the operator why rings stay idle.
+fn report_uring_state() {
+    if !fuse_uring_enabled() {
+        return;
+    }
+    let Ok(state) = std::fs::read_to_string(FUSE_ENABLE_URING) else {
+        // No such parameter: this kernel has no FUSE io_uring at all.
+        return;
+    };
+    let state = state.trim();
+    if state != "Y" && state != "1" {
+        eprintln!(
+            "censorfs: FUSE over io_uring is disabled by the kernel \
+             (enable_uring={state}); as root run \
+             `echo 1 > {FUSE_ENABLE_URING}` to enable it"
+        );
+    }
+}
+
 pub fn spawn_session(
     engine: Arc<ViewEngine>,
     view_id: ViewId,
     descriptor: std::os::fd::OwnedFd,
 ) -> crate::Result<()> {
+    report_uring_state();
     let threads = worker_threads();
     let adapter = FuseViewAdapter::new(engine, view_id)?;
     fuser::Session::from_fd(adapter, descriptor, fuser::SessionACL::All)
@@ -262,6 +294,27 @@ pub fn spawn_session(
         .map(|_background| {
             let _ = threads; // logged at mounter level if needed
         })
+}
+
+/// Placeholder attribute for a negative lookup reply (`nodeid = 0`).
+fn negative_attr() -> FileAttr {
+    FileAttr {
+        ino: 0,
+        size: 0,
+        blocks: 0,
+        atime: UNIX_EPOCH,
+        mtime: UNIX_EPOCH,
+        ctime: UNIX_EPOCH,
+        crtime: UNIX_EPOCH,
+        kind: FileType::RegularFile,
+        perm: 0,
+        nlink: 0,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        flags: 0,
+        blksize: 0,
+    }
 }
 
 fn errno(error: &CensorFsError) -> i32 {
@@ -299,7 +352,24 @@ impl Filesystem for FuseViewAdapter {
         if writeback_cache() && self.writable {
             // Kernel write-back page cache for buffered IO (see
             // `writeback_cache` for the freeze/syncfs constraint).
-            let _ = config.add_capabilities(fuser::consts::FUSE_WRITEBACK_CACHE);
+            let _ = config.add_capabilities(fuser::consts::FUSE_WRITEBACK_CACHE as u64);
+        }
+        if fuse_uring_enabled()
+            && config
+                .add_capabilities(fuser::consts::FUSE_OVER_IO_URING)
+                .is_ok()
+        {
+            // Every ring entry must be able to hold the largest request the
+            // kernel may send (`max_write` and `max_pages * PAGE_SIZE`), so both
+            // are capped to the entry payload when the ring transport is used.
+            let payload = fuser::io_uring_payload_size() as u32;
+            if payload > 0 {
+                let requested = max_write_bytes()
+                    .map(|bytes| bytes as u32)
+                    .unwrap_or(u32::MAX);
+                let _ = config.set_max_write(requested.min(payload));
+                let _ = config.set_max_readahead(payload);
+            }
         }
         Ok(())
     }
@@ -310,6 +380,14 @@ impl Filesystem for FuseViewAdapter {
             .and_then(|path| self.engine.lookup(self.view_id, &path));
         match result {
             Ok(entry) => reply.entry(&self.ttl(), &self.attr(&entry), 0),
+            // Negative caching: `nodeid = 0` teaches the kernel that the name
+            // does not exist for the entry TTL, so an O_CREAT/create loop
+            // skips the separate LOOKUP request before every CREATE. The
+            // kernel drops the negative dentry as soon as our CREATE reply
+            // instantiates the name.
+            Err(error) if error.code == ErrorCode::NotFound => {
+                reply.entry(&self.ttl(), &negative_attr(), 0)
+            }
             Err(error) => reply.error(errno(&error)),
         }
     }
@@ -352,12 +430,17 @@ impl Filesystem for FuseViewAdapter {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
-        let result = self.path(ino).and_then(|path| {
-            if offset < 0 {
-                return Err(CensorFsError::bad_request("negative read offset"));
-            }
-            self.engine.read_handle_guard(self.view_id, _fh, &path)
-        });
+        if offset < 0 {
+            return reply.error(libc::EINVAL);
+        }
+        // A file handle carries everything the engine needs; the inode
+        // mapping is only consulted when the kernel sends no handle.
+        let result = if _fh != 0 {
+            self.engine.read_handle_guard(self.view_id, _fh)
+        } else {
+            self.path(ino)
+                .and_then(|path| self.engine.read_path_guard(self.view_id, &path))
+        };
         match result {
             Ok(guard) => guard.with_slice(offset as u64, size, |slice| reply.data(slice)),
             Err(error) => reply.error(errno(&error)),

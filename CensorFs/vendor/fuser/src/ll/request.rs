@@ -971,11 +971,21 @@ mod op {
     pub struct Init<'a> {
         header: &'a fuse_in_header,
         arg: &'a fuse_init_in,
+        #[cfg(feature = "abi-7-42")]
+        flags2: u32,
     }
     impl_request!(Init<'a>);
     impl<'a> Init<'a> {
-        pub fn capabilities(&self) -> u32 {
-            self.arg.flags
+        /// Capability mask: `flags` in the low 32 bits, `flags2` in the high 32 bits.
+        pub fn capabilities(&self) -> u64 {
+            #[cfg(feature = "abi-7-42")]
+            {
+                self.arg.flags as u64 | (self.flags2 as u64) << 32
+            }
+            #[cfg(not(feature = "abi-7-42"))]
+            {
+                self.arg.flags as u64
+            }
         }
         pub fn max_readahead(&self) -> u32 {
             self.arg.max_readahead
@@ -985,11 +995,34 @@ mod op {
         }
 
         pub fn reply(&self, config: &crate::KernelConfig) -> Response<'a> {
+            #[cfg(feature = "abi-7-42")]
+            let init = {
+                let negotiated = self.capabilities() & config.requested;
+                // The kernel only consumes flags2 when the reply echoes FUSE_INIT_EXT.
+                let ext = self.arg.flags & FUSE_INIT_EXT != 0;
+                fuse_init_out {
+                    major: FUSE_KERNEL_VERSION,
+                    minor: FUSE_KERNEL_MINOR_VERSION,
+                    max_readahead: config.max_readahead,
+                    flags: (negotiated & u32::MAX as u64) as u32
+                        | if ext { FUSE_INIT_EXT } else { 0 },
+                    max_background: config.max_background,
+                    congestion_threshold: config.congestion_threshold(),
+                    max_write: config.max_write,
+                    time_gran: config.time_gran.as_nanos() as u32,
+                    max_pages: config.max_pages(),
+                    map_alignment: 0,
+                    flags2: if ext { (negotiated >> 32) as u32 } else { 0 },
+                    max_stack_depth: 0,
+                    unused: [0; 6],
+                }
+            };
+            #[cfg(not(feature = "abi-7-42"))]
             let init = fuse_init_out {
                 major: FUSE_KERNEL_VERSION,
                 minor: FUSE_KERNEL_MINOR_VERSION,
                 max_readahead: config.max_readahead,
-                flags: self.capabilities() & config.requested, // use requested features and reported as capable
+                flags: (self.capabilities() & config.requested) as u32, // use requested features and reported as capable
                 #[cfg(not(feature = "abi-7-13"))]
                 unused: 0,
                 #[cfg(feature = "abi-7-13")]
@@ -1753,10 +1786,21 @@ mod op {
                 header,
                 arg: data.fetch()?,
             }),
-            fuse_opcode::FUSE_INIT => Operation::Init(Init {
-                header,
-                arg: data.fetch()?,
-            }),
+            fuse_opcode::FUSE_INIT => {
+                let arg: &fuse_init_in = data.fetch()?;
+                #[cfg(feature = "abi-7-42")]
+                let flags2 = if arg.flags & FUSE_INIT_EXT != 0 {
+                    *data.fetch::<u32>()?
+                } else {
+                    0
+                };
+                Operation::Init(Init {
+                    header,
+                    arg,
+                    #[cfg(feature = "abi-7-42")]
+                    flags2,
+                })
+            }
             fuse_opcode::FUSE_OPENDIR => Operation::OpenDir(OpenDir {
                 header,
                 arg: data.fetch()?,

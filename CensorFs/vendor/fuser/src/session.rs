@@ -23,6 +23,21 @@ use crate::MountOption;
 use crate::{channel::Channel, mnt::Mount};
 #[cfg(feature = "abi-7-11")]
 use crate::{channel::ChannelSender, notify::Notifier};
+use crate::channel::SessionChannel;
+#[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+use crate::uring::{UringConfig, UringPool};
+
+/// Starts the io_uring transport; only available on sessions created by
+/// [`Session::spawn_workers`], which is where the required `Sync` bound holds.
+#[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+struct UringStarter(Box<dyn Fn(bool, bool) + Send + Sync>);
+
+#[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+impl fmt::Debug for UringStarter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UringStarter")
+    }
+}
 
 /// The max size of write requests from the kernel. The absolute minimum is 4k,
 /// FUSE recommends at least 128k, max 16M. The FUSE default is 16M on macOS
@@ -67,6 +82,18 @@ pub struct Session<FS: Filesystem> {
     pub(crate) initialized: AtomicBool,
     /// True if the filesystem was destroyed (destroy operation done)
     pub(crate) destroyed: AtomicBool,
+    /// `(kernel offered, negotiated)` for `FUSE_OVER_IO_URING`, recorded during INIT.
+    #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+    pub(crate) uring_init: std::sync::OnceLock<(bool, bool)>,
+    /// Starts the ring transport once the INIT reply has been sent.
+    #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+    uring_start: std::sync::OnceLock<UringStarter>,
+    /// Guard so the ring transport is started at most once.
+    #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+    uring_started: AtomicBool,
+    /// Running io_uring queues, if the ring transport could be enabled.
+    #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+    uring: Mutex<Option<UringPool>>,
 }
 
 impl<FS: Filesystem> AsFd for Session<FS> {
@@ -118,6 +145,14 @@ impl<FS: Filesystem> Session<FS> {
             proto_minor: 0,
             initialized: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
+            #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+            uring_init: std::sync::OnceLock::new(),
+            #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+            uring_start: std::sync::OnceLock::new(),
+            #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+            uring_started: AtomicBool::new(false),
+            #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+            uring: Mutex::new(None),
         })
     }
 
@@ -135,6 +170,14 @@ impl<FS: Filesystem> Session<FS> {
             proto_minor: 0,
             initialized: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
+            #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+            uring_init: std::sync::OnceLock::new(),
+            #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+            uring_start: std::sync::OnceLock::new(),
+            #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+            uring_started: AtomicBool::new(false),
+            #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+            uring: Mutex::new(None),
         }
     }
 
@@ -186,7 +229,7 @@ impl<FS: Filesystem> Session<FS> {
             match self.ch.receive(buf) {
                 Ok(size) => {
                     let dispatch_start = if trace_requests { Some(std::time::Instant::now()) } else { None };
-                    match Request::new(self.ch.sender(), &buf[..size]) {
+                    match Request::new(SessionChannel::Fuse(self.ch.sender()), &buf[..size]) {
                         // Dispatch request
                         Some(req) => req.dispatch(self),
                         // Quit loop on illegal request
@@ -232,6 +275,25 @@ impl<FS: Filesystem> Session<FS> {
     pub fn notifier(&self) -> Notifier {
         Notifier::new(self.ch.sender())
     }
+
+    /// Start the io_uring transport after the INIT reply has been sent.
+    ///
+    /// Called once per request by the dispatch loop; the first call after INIT
+    /// does the work, later calls return after a single atomic read.
+    #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+    pub(crate) fn finish_init(&self) {
+        let Some(&(offered, accepted)) = self.uring_init.get() else {
+            return;
+        };
+        if self.uring_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(starter) = self.uring_start.get() else {
+            warn!("FUSE over io_uring unavailable: session does not use concurrent dispatch");
+            return;
+        };
+        (starter.0)(offered, accepted);
+    }
 }
 
 #[derive(Debug)]
@@ -272,10 +334,59 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     pub fn spawn_workers(self, threads: usize) -> io::Result<BackgroundSession> {
         BackgroundSession::new_workers(self, threads.max(1))
     }
+
+    /// Bring up the ring transport for a negotiated `FUSE_OVER_IO_URING`.
+    #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+    fn start_uring(se: &Arc<Session<FS>>, offered: bool, accepted: bool) {
+        // The daemon has no logger installed, so the transport decision is also
+        // written to stderr: it happens once per mount and is the only signal
+        // telling an operator whether requests moved to the rings.
+        fn report(message: &str) {
+            info!("{}", message);
+            eprintln!("{}", message);
+        }
+
+        if !crate::uring::enabled_by_env() {
+            report("FUSE over io_uring disabled (set CENSORFS_FUSE_URING=1 to enable); using /dev/fuse");
+            return;
+        }
+        if !offered {
+            report("FUSE over io_uring not offered by kernel (enable_uring is off); using /dev/fuse");
+            return;
+        }
+        if !accepted {
+            report("FUSE over io_uring was not negotiated; using /dev/fuse");
+            return;
+        }
+
+        let cfg = UringConfig::from_env();
+        match crate::uring::start(Arc::downgrade(se), se.ch.as_fd().as_raw_fd(), &cfg) {
+            Ok(pool) => {
+                report(&format!(
+                    "FUSE over io_uring enabled: rings={} depth={} payload={}KiB",
+                    cfg.rings,
+                    cfg.depth,
+                    cfg.payload_bytes / 1024
+                ));
+                *se.uring.lock().unwrap() = Some(pool);
+            }
+            Err(err) => report(&format!(
+                "FUSE over io_uring setup failed ({}); using /dev/fuse",
+                err
+            )),
+        }
+    }
 }
 
 impl<FS: Filesystem> Drop for Session<FS> {
     fn drop(&mut self) {
+        #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+        if let Ok(slot) = self.uring.get_mut() {
+            if let Some(mut pool) = slot.take() {
+                pool.shutdown();
+            }
+        }
+
         if !self.destroyed.swap(true, Ordering::SeqCst) {
             self.filesystem.destroy();
         }
@@ -324,6 +435,16 @@ impl BackgroundSession {
         let sender = se.ch.sender();
         let mount = std::mem::take(&mut *se.mount.lock().unwrap()).map(|(_, mount)| mount);
         let se = Arc::new(se);
+        #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+        {
+            let weak = Arc::downgrade(&se);
+            let starter = UringStarter(Box::new(move |offered: bool, accepted: bool| {
+                if let Some(session) = weak.upgrade() {
+                    Session::<FS>::start_uring(&session, offered, accepted);
+                }
+            }));
+            let _ = se.uring_start.set(starter);
+        }
         let guard = thread::spawn(move || {
             let mut handles = Vec::with_capacity(threads.saturating_sub(1));
             for _ in 1..threads {

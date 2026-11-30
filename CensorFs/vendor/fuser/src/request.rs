@@ -6,14 +6,14 @@
 //! TODO: This module is meant to go away soon in favor of `ll::Request`.
 
 use std::sync::atomic::Ordering;
-use crate::ll::{fuse_abi as abi, Errno, Response};
+use crate::ll::{Errno, Response};
 use log::{debug, error, warn};
 use std::convert::TryFrom;
 #[cfg(feature = "abi-7-28")]
 use std::convert::TryInto;
 use std::path::Path;
 
-use crate::channel::ChannelSender;
+use crate::channel::SessionChannel;
 use crate::ll::Request as _;
 #[cfg(feature = "abi-7-21")]
 use crate::reply::ReplyDirectoryPlus;
@@ -28,7 +28,7 @@ use crate::{ll, KernelConfig};
 #[derive(Debug)]
 pub struct Request<'a> {
     /// Channel sender for sending the reply
-    ch: ChannelSender,
+    ch: SessionChannel,
     /// Request raw data
     #[allow(unused)]
     data: &'a [u8],
@@ -38,7 +38,7 @@ pub struct Request<'a> {
 
 impl<'a> Request<'a> {
     /// Create a new request from the given data
-    pub(crate) fn new(ch: ChannelSender, data: &'a [u8]) -> Option<Request<'a>> {
+    pub(crate) fn new(ch: SessionChannel, data: &'a [u8]) -> Option<Request<'a>> {
         let request = match ll::AnyRequest::try_from(data) {
             Ok(request) => request,
             Err(err) => {
@@ -67,6 +67,12 @@ impl<'a> Request<'a> {
         if let Err(err) = res {
             warn!("Request {:?}: Failed to send reply: {}", unique, err)
         }
+
+        // The kernel creates the io_uring queues only after the INIT reply
+        // (which carries `FUSE_OVER_IO_URING`) reaches it, so the ring transport
+        // starts strictly after this send.
+        #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+        se.finish_init();
     }
 
     fn dispatch_req<FS: Filesystem>(
@@ -162,11 +168,27 @@ impl<'a> Request<'a> {
                 // Reply with our desired version and settings. If the kernel supports a
                 // larger major version, it'll re-send a matching init message. If it
                 // supports only lower major versions, we replied with an error above.
+                let negotiated = x.capabilities() & config.requested;
+                #[cfg(feature = "abi-7-42")]
+                let over_io_uring = crate::consts::FUSE_OVER_IO_URING;
+                #[cfg(not(feature = "abi-7-42"))]
+                let over_io_uring = 0u64;
+                #[cfg(all(feature = "abi-7-42", target_os = "linux"))]
+                {
+                    let offered = x.capabilities() & over_io_uring != 0;
+                    let accepted = negotiated & over_io_uring != 0;
+                    let _ = se.uring_init.set((offered, accepted));
+                }
                 debug!(
-                    "INIT response: ABI {}.{}, flags {:#x}, max readahead {}, max write {}",
-                    abi::FUSE_KERNEL_VERSION,
-                    abi::FUSE_KERNEL_MINOR_VERSION,
-                    x.capabilities() & config.requested,
+                    "INIT: kernel {}, capabilities {:#x}, negotiated {:#x} (flags {:#x}, flags2 {:#x}), \
+                     io_uring requested {} accepted {}, max readahead {}, max write {}",
+                    x.version(),
+                    x.capabilities(),
+                    negotiated,
+                    negotiated & u32::MAX as u64,
+                    (negotiated >> 32) as u32,
+                    x.capabilities() & over_io_uring != 0,
+                    negotiated & over_io_uring != 0,
                     config.max_readahead,
                     config.max_write
                 );

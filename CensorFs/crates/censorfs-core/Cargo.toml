@@ -19,7 +19,7 @@ uuid.workspace = true
 walkdir.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-fuser = { version = "=0.15.1", default-features = false, features = ["abi-7-31"] }
+fuser = { version = "=0.15.1", default-features = false, features = ["abi-7-42"] }
 libc = "=0.2.161"
 
 [dev-dependencies]
