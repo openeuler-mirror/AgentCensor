@@ -7,7 +7,12 @@ license.workspace = true
 
 [dependencies]
 clap = { workspace = true }
+libc = "=0.2.161"
 
 [[bin]]
 name = "censorfs-bench"
 path = "src/main.rs"
+
+[[bin]]
+name = "censorfs-fio"
+path = "src/bin/fio.rs"

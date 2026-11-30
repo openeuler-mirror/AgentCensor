@@ -1777,6 +1777,20 @@ impl ViewEngine {
         mode: u32,
         exclusive: bool,
     ) -> Result<()> {
+        self.create_file_entry(view_id, path, data, mode, exclusive).map(|_| ())
+    }
+
+    /// Create a file and hand back both the resulting entry and the staged
+    /// buffer, so the FUSE CREATE path can open a handle on that exact buffer
+    /// without a second engine lookup or pending-table scan.
+    pub fn create_file_entry(
+        &self,
+        view_id: ViewId,
+        path: LogicalPath,
+        data: &[u8],
+        mode: u32,
+        exclusive: bool,
+    ) -> Result<(ManifestEntry, Arc<RwLock<Vec<u8>>>)> {
         let view = self.context(view_id)?;
         if !view.handle.can_write {
             return Err(CensorFsError::new(ErrorCode::ReadOnly, "view is read-only"));
@@ -1785,20 +1799,21 @@ impl ViewEngine {
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.exclusive();
         Self::require_parent(&view, &path)?;
-        if exclusive && Self::lookup_in(&view, &path).is_some() {
+        // One existence probe covers the exclusive-create check, the directory
+        // guard and atime reuse (was three lookups on the create hot path).
+        let existing = Self::lookup_in(&view, &path);
+        if exclusive && existing.is_some() {
             return Err(CensorFsError::new(
                 ErrorCode::AlreadyExistsDifferent,
                 "path already exists",
             ));
         }
-        if matches!(Self::lookup_in(&view, &path), Some(e) if e.kind == EntryKind::Directory) {
+        if matches!(&existing, Some(entry) if entry.kind == EntryKind::Directory) {
             return Err(CensorFsError::bad_request(
                 "cannot replace a directory with a file",
             ));
         }
-        let atime_ns = Self::lookup_in(&view, &path)
-            .map(|entry| entry.atime_ns)
-            .unwrap_or_else(now_ns);
+        let atime_ns = existing.map(|entry| entry.atime_ns).unwrap_or_else(now_ns);
         // Deferred creation: reserve the object name, make the file visible
         // via the overlay, and stage the content in memory. The upper object
         // and the journal Upsert appear together at the next materialization
@@ -1806,18 +1821,57 @@ impl ViewEngine {
         // write-back data. create therefore costs only memory operations.
         let storage_name = ticket.upper.reserve_name();
         let size = data.len() as u64;
+        let mtime_ns = now_ns();
         let entry = OverlayEntry::File {
             storage_name: storage_name.clone(),
             mode: mode & 0o777,
             atime_ns,
-            mtime_ns: now_ns(),
+            mtime_ns,
             size,
         };
         ticket.overlay.write().insert(path.clone(), entry);
         ticket.bump_directory_version();
         let buffer = Arc::new(RwLock::new(data.to_vec()));
         ticket.update_linked_buffers(&path, data);
-        ticket.stage_create(path, buffer, mode & 0o777, atime_ns, storage_name)
+        ticket.stage_create(
+            path.clone(),
+            Arc::clone(&buffer),
+            mode & 0o777,
+            atime_ns,
+            storage_name,
+        )?;
+        Ok((
+            ManifestEntry {
+                path,
+                kind: EntryKind::File,
+                mode: mode & 0o777,
+                size,
+                atime_ns,
+                mtime_ns,
+                object_id: None,
+                content_digest: None,
+            },
+            buffer,
+        ))
+    }
+
+    /// Attach an open handle to a buffer staged by `create_file_entry`, so a
+    /// freshly created file can be opened without re-reading or materializing.
+    pub fn open_staged(
+        &self,
+        view_id: ViewId,
+        path: LogicalPath,
+        data: Arc<RwLock<Vec<u8>>>,
+        writable: bool,
+    ) -> Result<u64> {
+        let view = self.context(view_id)?;
+        if writable && !view.handle.can_write {
+            return Err(CensorFsError::new(ErrorCode::ReadOnly, "view is read-only"));
+        }
+        match view.ticket {
+            Some(ticket) => ticket.open_handle(view_id, path, data, true, writable),
+            None => Ok(0),
+        }
     }
 
     pub fn write_file(&self, view_id: ViewId, path: LogicalPath, data: &[u8]) -> Result<()> {
@@ -2262,6 +2316,19 @@ impl ViewEngine {
         atime_ns: u64,
         mtime_ns: u64,
     ) -> Result<()> {
+        self.utimens_partial(view_id, path, Some(atime_ns), Some(mtime_ns))
+            .map(|_| ())
+    }
+
+    /// Partial time update that returns the resulting entry, so the FUSE
+    /// SETATTR reply does not need a second engine lookup.
+    pub fn utimens_partial(
+        &self,
+        view_id: ViewId,
+        path: LogicalPath,
+        atime_ns: Option<u64>,
+        mtime_ns: Option<u64>,
+    ) -> Result<ManifestEntry> {
         let view = self.context(view_id)?;
         if !view.handle.can_write {
             return Err(CensorFsError::new(ErrorCode::ReadOnly, "view is read-only"));
@@ -2271,6 +2338,8 @@ impl ViewEngine {
         let _paths = ticket.path_locks.exclusive();
         let entry =
             Self::lookup_in(&view, &path).ok_or_else(|| CensorFsError::not_found("path", &path))?;
+        let atime_ns = atime_ns.unwrap_or(entry.atime_ns);
+        let mtime_ns = mtime_ns.unwrap_or(entry.mtime_ns);
         let updated = match ticket.overlay.read().get(&path).cloned() {
             Some(OverlayEntry::File {
                 storage_name,
@@ -2308,7 +2377,26 @@ impl ViewEngine {
         };
         ticket.patch_pending(&path, None, Some(atime_ns), Some(mtime_ns));
         ticket.overlay.write().insert(path.clone(), updated.clone());
-        ticket.append_delta(DeltaOp::Metadata, path, None, Some(updated))
+        ticket.append_delta(DeltaOp::Metadata, path.clone(), None, Some(updated))?;
+        Self::lookup_in(&view, &path).ok_or_else(|| CensorFsError::not_found("path", &path))
+    }
+
+    /// True when the overlay tombstone says this path no longer exists and no
+    /// staged write is pending for it. The FUSE adapter uses this to answer the
+    /// close-time mtime SETATTR of an already-unlinked inode without mutating
+    /// (there is no upper object and the timestamp is not durable).
+    pub fn is_deleted(&self, view_id: ViewId, path: &LogicalPath) -> bool {
+        let Ok(view) = self.context(view_id) else {
+            return false;
+        };
+        let Some(ticket) = view.ticket else {
+            return false;
+        };
+        let deleted = {
+            let overlay = ticket.overlay.read();
+            matches!(overlay.get(path), Some(OverlayEntry::Deleted))
+        };
+        deleted && !ticket.has_pending(path)
     }
 
     /// FUSE fsync op: scope the sync to the single requested file (drain its

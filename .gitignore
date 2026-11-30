@@ -36,5 +36,6 @@ __pycache__/
 *.pyo
 .pytest_cache/
 
-# 本地实验/中间产物（不进入版本库）
 tmp-test/
+CensorFs/docs/bench/
+.trae/

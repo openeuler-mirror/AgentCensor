@@ -44,6 +44,10 @@ pub struct FuseViewAdapter {
     /// directory_version at build time; entries are rebuilt when the version
     /// moves so listings never go stale after create/unlink/rename.
     snapshot_cache: Mutex<HashMap<u64, (u64, Arc<Vec<(u64, FileType, String)>>)>>,
+    /// Last attr handed to the kernel, keyed by inode. Only consulted for the
+    /// close-time SETATTR of an already-unlinked inode, where the name no
+    /// longer resolves but the reply still has to carry a valid attr.
+    inode_attrs: RwLock<HashMap<u64, FileAttr>>,
     /// View owner, fixed for the lifetime of the mount: `attr` is on the
     /// lookup/getattr hot path and must not re-lock the engine view registry.
     owner_uid: u32,
@@ -64,6 +68,7 @@ impl FuseViewAdapter {
             directories: Mutex::new(HashMap::new()),
             next_directory: AtomicU64::new(1),
             snapshot_cache: Mutex::new(HashMap::new()),
+            inode_attrs: RwLock::new(HashMap::new()),
             owner_uid: view.owner_uid,
             owner_gid: view.owner_gid,
         })
@@ -120,6 +125,15 @@ impl FuseViewAdapter {
         LogicalPath::new(bytes)
     }
 
+    /// True when this inode maps to a path the engine already unlinked: the
+    /// name no longer resolves, but an open handle may still exist.
+    fn is_unlinked_inode(&self, ino: u64) -> bool {
+        match self.path(ino) {
+            Ok(path) => self.engine.is_deleted(self.view_id, &path),
+            Err(_) => false,
+        }
+    }
+
     fn attr(&self, entry: &ManifestEntry) -> FileAttr {
         let kind = match entry.kind {
             EntryKind::File => FileType::RegularFile,
@@ -127,7 +141,7 @@ impl FuseViewAdapter {
         };
         let atime = UNIX_EPOCH + Duration::from_nanos(entry.atime_ns);
         let mtime = UNIX_EPOCH + Duration::from_nanos(entry.mtime_ns);
-        FileAttr {
+        let attr = FileAttr {
             ino: self.inode(&entry.path),
             size: entry.size,
             blocks: entry.size.div_ceil(512),
@@ -147,7 +161,11 @@ impl FuseViewAdapter {
             rdev: 0,
             blksize: 4096,
             flags: 0,
+        };
+        if self.writable {
+            self.inode_attrs.write().insert(attr.ino, attr);
         }
+        attr
     }
 
     /// Version-checked readdir snapshot. For ticket views the engine's
@@ -315,6 +333,17 @@ fn negative_attr() -> FileAttr {
         flags: 0,
         blksize: 0,
     }
+}
+
+fn time_to_ns(value: TimeOrNow) -> u64 {
+    let time = match value {
+        TimeOrNow::SpecificTime(value) => value,
+        TimeOrNow::Now => SystemTime::now(),
+    };
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
 }
 
 fn errno(error: &CensorFsError) -> i32 {
@@ -575,16 +604,20 @@ impl Filesystem for FuseViewAdapter {
         reply: ReplyCreate,
     ) {
         let result = self.child(parent, name).and_then(|path| {
-            self.engine
-                .create_file(self.view_id, path.clone(), &[], mode, true)?;
-            // Open without materializing the just-staged content: the handle
-            // shares the pending buffer, keeping CREATE memory-only.
-            let handle = self.engine.open_created(
+            // Create and open in one engine pass: `create_file_entry` hands
+            // back the entry it just staged and the exact buffer to attach, so
+            // CREATE needs neither a follow-up lookup nor a pending-table scan.
+            let writable = flags & (libc::O_WRONLY | libc::O_RDWR) != 0;
+            let (entry, buffer) = self.engine.create_file_entry(
                 self.view_id,
                 path.clone(),
-                flags & (libc::O_WRONLY | libc::O_RDWR) != 0,
+                &[],
+                mode,
+                true,
             )?;
-            let entry = self.engine.lookup(self.view_id, &path)?;
+            let handle = self
+                .engine
+                .open_staged(self.view_id, path, buffer, writable)?;
             Ok((entry, handle))
         });
         match result {
@@ -682,9 +715,12 @@ impl Filesystem for FuseViewAdapter {
         }
     }
 
-    /// close() in writeback-cache mode; the kernel sends FLUSH per open
-    /// description. Acknowledge so close succeeds (page writeback itself is
-    /// asynchronous; freeze safety relies on a prior `syncfs`).
+    /// close() in writeback-cache mode would send FLUSH per open description,
+    /// but this filesystem has nothing to flush: writeback lands asynchronously
+    /// in the ticket's pending buffers and durability is enforced at the
+    /// freeze/fsync boundary. Answering ENOSYS (once) is the documented way to
+    /// tell the kernel not to send FLUSH at all, which removes a round trip
+    /// from every close; the kernel turns this reply into a success.
     fn flush(
         &self,
         _request: &Request<'_>,
@@ -693,7 +729,7 @@ impl Filesystem for FuseViewAdapter {
         _lock_owner: u64,
         reply: ReplyEmpty,
     ) {
-        reply.ok();
+        reply.error(libc::ENOSYS);
     }
 
     fn setattr(
@@ -714,6 +750,28 @@ impl Filesystem for FuseViewAdapter {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
+        // Fast path for the writeback close-time timestamp update of an inode
+        // that was unlinked between writeback and close: POSIX lets an open fd
+        // touch an unlinked file, so answering from the cached attr keeps
+        // close() from failing with ENOENT without resolving the dead name.
+        if size.is_none()
+            && mode.is_none()
+            && uid.is_none()
+            && gid.is_none()
+            && (atime.is_some() || mtime.is_some())
+            && self.is_unlinked_inode(ino)
+        {
+            if let Some(mut attr) = self.inode_attrs.read().get(&ino).copied() {
+                if let Some(value) = atime.map(time_to_ns) {
+                    attr.atime = UNIX_EPOCH + Duration::from_nanos(value);
+                }
+                if let Some(value) = mtime.map(time_to_ns) {
+                    attr.mtime = UNIX_EPOCH + Duration::from_nanos(value);
+                    attr.ctime = attr.mtime;
+                }
+                return reply.attr(&self.ttl(), &attr);
+            }
+        }
         let result = self.path(ino).and_then(|path| {
             if uid.is_some() || gid.is_some() {
                 return Err(CensorFsError::new(
@@ -732,25 +790,17 @@ impl Filesystem for FuseViewAdapter {
                 self.engine.chmod(self.view_id, path.clone(), mode)?;
             }
             if atime.is_some() || mtime.is_some() {
-                let current = self.engine.lookup(self.view_id, &path)?;
-                let to_ns = |value: TimeOrNow| {
-                    let time = match value {
-                        TimeOrNow::SpecificTime(value) => value,
-                        TimeOrNow::Now => SystemTime::now(),
-                    };
-                    time.duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos()
-                        .min(u64::MAX as u128) as u64
-                };
-                self.engine.utimens(
+                // One engine pass: the update returns the resulting entry, so
+                // the reply needs no trailing lookup.
+                self.engine.utimens_partial(
                     self.view_id,
                     path.clone(),
-                    atime.map(to_ns).unwrap_or(current.atime_ns),
-                    mtime.map(to_ns).unwrap_or(current.mtime_ns),
-                )?;
+                    atime.map(time_to_ns),
+                    mtime.map(time_to_ns),
+                )
+            } else {
+                self.engine.lookup(self.view_id, &path)
             }
-            self.engine.lookup(self.view_id, &path)
         });
         match result {
             Ok(entry) => reply.attr(&self.ttl(), &self.attr(&entry)),
