@@ -106,6 +106,52 @@ impl UpperDirectory {
         Ok(())
     }
 
+    /// Write several dirty ranges of one object under a single open and pin
+    /// the length. `payload` holds the ranges concatenated in `runs` order.
+    /// Used by the synchronous materialization of a batched write-through:
+    /// one open and one `set_len` cover every accumulated 4KiB granule.
+    pub fn write_runs(
+        &self,
+        name: &str,
+        runs: &[(usize, usize)],
+        payload: &[u8],
+        len: u64,
+    ) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let file = match self.open_child(name, true) {
+            Ok(file) => file,
+            Err(error) if error.code == ErrorCode::AlreadyExistsDifferent => {
+                self.open_rw(name)?
+            }
+            Err(error) => return Err(error),
+        };
+        let mut offset = 0usize;
+        for &(from, to) in runs {
+            let span = to - from;
+            if span > 0 {
+                file.write_all_at(&payload[offset..offset + span], from as u64)?;
+                offset += span;
+            }
+        }
+        file.set_len(len)?;
+        Ok(())
+    }
+
+    /// Pin an object's length, creating it when missing. Materialization uses
+    /// this after writing the dirty ranges: holes inside the written span are
+    /// zero-filled by the filesystem, matching the buffer's sparse content.
+    pub fn set_len(&self, name: &str, len: u64) -> Result<()> {
+        let file = match self.open_child(name, true) {
+            Ok(file) => file,
+            Err(error) if error.code == ErrorCode::AlreadyExistsDifferent => {
+                self.open_rw(name)?
+            }
+            Err(error) => return Err(error),
+        };
+        file.set_len(len)?;
+        Ok(())
+    }
+
     /// fsync a single object file (no directory sync; the freeze boundary's
     /// `sync_names` covers the directory entry). The flusher uses this to
     /// start physical writes while the kernel is still delivering FUSE
