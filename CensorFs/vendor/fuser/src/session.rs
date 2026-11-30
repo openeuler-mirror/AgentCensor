@@ -8,6 +8,7 @@
 use libc::{EAGAIN, EINTR, ENODEV, ENOENT};
 use log::{info, warn};
 use nix::unistd::geteuid;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::fmt;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -63,9 +64,9 @@ pub struct Session<FS: Filesystem> {
     /// FUSE protocol minor version
     pub(crate) proto_minor: u32,
     /// True if the filesystem is initialized (init operation done)
-    pub(crate) initialized: bool,
+    pub(crate) initialized: AtomicBool,
     /// True if the filesystem was destroyed (destroy operation done)
-    pub(crate) destroyed: bool,
+    pub(crate) destroyed: AtomicBool,
 }
 
 impl<FS: Filesystem> AsFd for Session<FS> {
@@ -115,8 +116,8 @@ impl<FS: Filesystem> Session<FS> {
             session_owner: geteuid().as_raw(),
             proto_major: 0,
             proto_minor: 0,
-            initialized: false,
-            destroyed: false,
+            initialized: AtomicBool::new(false),
+            destroyed: AtomicBool::new(false),
         })
     }
 
@@ -132,8 +133,8 @@ impl<FS: Filesystem> Session<FS> {
             session_owner: geteuid().as_raw(),
             proto_major: 0,
             proto_minor: 0,
-            initialized: false,
-            destroyed: false,
+            initialized: AtomicBool::new(false),
+            destroyed: AtomicBool::new(false),
         }
     }
 
@@ -141,7 +142,7 @@ impl<FS: Filesystem> Session<FS> {
     /// calls into the filesystem. This read-dispatch-loop is non-concurrent to prevent
     /// having multiple buffers (which take up much memory), but the filesystem methods
     /// may run concurrent by spawning threads.
-    pub fn run(&mut self) -> io::Result<()> {
+    pub fn run(&self) -> io::Result<()> {
         // Buffer for receiving requests from the kernel. Only one is allocated and
         // it is reused immediately after dispatching to conserve memory and allocations.
         let mut buffer = vec![0; BUFFER_SIZE];
@@ -225,11 +226,20 @@ impl<FS: 'static + Filesystem + Send> Session<FS> {
     }
 }
 
+impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
+    /// Run `threads` dispatch loops over the same FUSE connection. The
+    /// kernel delivers one request per read from any of the duplicated
+    /// readers, so requests are processed concurrently; replies are matched
+    /// by unique id and safe to write from any thread.
+    pub fn spawn_workers(self, threads: usize) -> io::Result<BackgroundSession> {
+        BackgroundSession::new_workers(self, threads.max(1))
+    }
+}
+
 impl<FS: Filesystem> Drop for Session<FS> {
     fn drop(&mut self) {
-        if !self.destroyed {
+        if !self.destroyed.swap(true, Ordering::SeqCst) {
             self.filesystem.destroy();
-            self.destroyed = true;
         }
 
         if let Some((mountpoint, _mount)) = std::mem::take(&mut *self.mount.lock().unwrap()) {
@@ -258,9 +268,35 @@ impl BackgroundSession {
         let sender = se.ch.sender();
         // Take the fuse_session, so that we can unmount it
         let mount = std::mem::take(&mut *se.mount.lock().unwrap()).map(|(_, mount)| mount);
+        let guard = thread::spawn(move || se.run());
+        Ok(BackgroundSession {
+            guard,
+            #[cfg(feature = "abi-7-11")]
+            sender,
+            _mount: mount,
+        })
+    }
+    /// Like [`BackgroundSession::new`], but runs `threads` concurrent
+    /// dispatch loops over the shared FUSE connection.
+    pub fn new_workers<FS: Filesystem + Send + Sync + 'static>(
+        se: Session<FS>,
+        threads: usize,
+    ) -> io::Result<BackgroundSession> {
+        #[cfg(feature = "abi-7-11")]
+        let sender = se.ch.sender();
+        let mount = std::mem::take(&mut *se.mount.lock().unwrap()).map(|(_, mount)| mount);
+        let se = Arc::new(se);
         let guard = thread::spawn(move || {
-            let mut se = se;
-            se.run()
+            let mut handles = Vec::with_capacity(threads.saturating_sub(1));
+            for _ in 1..threads {
+                let se = Arc::clone(&se);
+                handles.push(thread::spawn(move || se.run()));
+            }
+            let primary = se.run();
+            for handle in handles {
+                let _ = handle.join();
+            }
+            primary
         });
         Ok(BackgroundSession {
             guard,

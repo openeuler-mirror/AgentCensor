@@ -161,16 +161,33 @@ impl FuseViewAdapter {
     }
 }
 
+/// Number of concurrent FUSE dispatch loops, overridable via
+/// `CENSORFS_FUSE_THREADS` (default: min(4, available parallelism)).
+fn worker_threads() -> usize {
+    std::env::var("CENSORFS_FUSE_THREADS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|threads| *threads > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|value| value.get().min(4))
+                .unwrap_or(4)
+        })
+}
+
 pub fn spawn_session(
     engine: Arc<ViewEngine>,
     view_id: ViewId,
     descriptor: std::os::fd::OwnedFd,
 ) -> crate::Result<()> {
+    let threads = worker_threads();
     let adapter = FuseViewAdapter::new(engine, view_id)?;
     fuser::Session::from_fd(adapter, descriptor, fuser::SessionACL::All)
-        .spawn()
+        .spawn_workers(threads)
         .map_err(Into::into)
-        .map(|_background| ())
+        .map(|_background| {
+            let _ = threads; // logged at mounter level if needed
+        })
 }
 
 fn errno(error: &CensorFsError) -> i32 {
@@ -191,14 +208,18 @@ fn errno(error: &CensorFsError) -> i32 {
 
 impl Filesystem for FuseViewAdapter {
     fn init(
-        &mut self,
+        &self,
         _request: &Request<'_>,
-        _config: &mut KernelConfig,
+        config: &mut KernelConfig,
     ) -> std::result::Result<(), libc::c_int> {
+        // More in-flight background requests: without this the kernel
+        // throttles async reads/writes to the default 16, capping
+        // multi-threaded DIRECT_IO throughput.
+        let _ = config.set_max_background(64);
         Ok(())
     }
 
-    fn lookup(&mut self, _request: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&self, _request: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let result = self
             .child(parent, name)
             .and_then(|path| self.engine.lookup(self.view_id, &path));
@@ -208,7 +229,7 @@ impl Filesystem for FuseViewAdapter {
         }
     }
 
-    fn getattr(&mut self, _request: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+    fn getattr(&self, _request: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
         let result = self
             .path(ino)
             .and_then(|path| self.engine.lookup(self.view_id, &path));
@@ -218,7 +239,7 @@ impl Filesystem for FuseViewAdapter {
         }
     }
 
-    fn open(&mut self, _request: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+    fn open(&self, _request: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
         let wants_write = flags & (libc::O_WRONLY | libc::O_RDWR) != 0;
         if wants_write && !self.writable {
             return reply.error(libc::EROFS);
@@ -240,7 +261,7 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn read(
-        &mut self,
+        &self,
         _request: &Request<'_>,
         ino: u64,
         _fh: u64,
@@ -264,7 +285,7 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn write(
-        &mut self,
+        &self,
         _request: &Request<'_>,
         _ino: u64,
         fh: u64,
@@ -288,7 +309,7 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn release(
-        &mut self,
+        &self,
         _request: &Request<'_>,
         _ino: u64,
         fh: u64,
@@ -304,7 +325,7 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn readdir(
-        &mut self,
+        &self,
         _request: &Request<'_>,
         ino: u64,
         _fh: u64,
@@ -335,7 +356,7 @@ impl Filesystem for FuseViewAdapter {
         }
     }
 
-    fn opendir(&mut self, _request: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+    fn opendir(&self, _request: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
         match self.directory_snapshot(ino) {
             Ok(snapshot) => {
                 let handle = self.next_directory.fetch_add(1, Ordering::SeqCst);
@@ -347,7 +368,7 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn releasedir(
-        &mut self,
+        &self,
         _request: &Request<'_>,
         _ino: u64,
         fh: u64,
@@ -362,7 +383,7 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn mkdir(
-        &mut self,
+        &self,
         _request: &Request<'_>,
         parent: u64,
         name: &OsStr,
@@ -381,7 +402,7 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn create(
-        &mut self,
+        &self,
         _request: &Request<'_>,
         parent: u64,
         name: &OsStr,
@@ -413,7 +434,7 @@ impl Filesystem for FuseViewAdapter {
         }
     }
 
-    fn unlink(&mut self, _request: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    fn unlink(&self, _request: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let result = self
             .child(parent, name)
             .and_then(|path| self.engine.unlink(self.view_id, path));
@@ -423,7 +444,7 @@ impl Filesystem for FuseViewAdapter {
         }
     }
 
-    fn rmdir(&mut self, _request: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    fn rmdir(&self, _request: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let result = self
             .child(parent, name)
             .and_then(|path| self.engine.rmdir(self.view_id, path));
@@ -434,7 +455,7 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn rename(
-        &mut self,
+        &self,
         _request: &Request<'_>,
         parent: u64,
         name: &OsStr,
@@ -457,7 +478,7 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn link(
-        &mut self,
+        &self,
         _request: &Request<'_>,
         ino: u64,
         newparent: u64,
@@ -479,7 +500,7 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn fsync(
-        &mut self,
+        &self,
         _request: &Request<'_>,
         _ino: u64,
         _fh: u64,
@@ -493,7 +514,7 @@ impl Filesystem for FuseViewAdapter {
     }
 
     fn setattr(
-        &mut self,
+        &self,
         _request: &Request<'_>,
         ino: u64,
         mode: Option<u32>,

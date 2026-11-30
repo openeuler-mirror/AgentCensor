@@ -5,6 +5,12 @@
 //! Fairness note: seq/rand reads on ext4 may hit the kernel page cache, while
 //! CensorFS writable views are mounted with FOPEN_DIRECT_IO (no page cache).
 //! Read-side numbers therefore favour ext4; this matches real usage patterns.
+//!
+//! Multi-threading: `--threads N` splits rand/meta workloads across N worker
+//! threads, each owning an independent file (or directory) so there is no
+//! cross-thread sharing at the target filesystem level. Throughput is derived
+//! from per-phase wall time (all threads), latency percentiles from merged
+//! per-op samples.
 
 use clap::Parser;
 use std::fs::{self, File, OpenOptions};
@@ -23,12 +29,18 @@ struct Arguments {
     /// Sequential transfer size in MiB
     #[arg(long, default_value_t = 256)]
     seq_size_mib: u64,
-    /// Random-I/O area size in MiB
+    /// Random-I/O area size in MiB (per thread)
     #[arg(long, default_value_t = 64)]
     rand_size_mib: u64,
-    /// Number of files for metadata workloads
+    /// Number of files for metadata workloads (per thread)
     #[arg(long, default_value_t = 1000)]
     meta_count: usize,
+    /// Parallel worker threads for rand/meta workloads
+    #[arg(long, default_value_t = 1)]
+    threads: usize,
+    /// Run the full sweep matrix (seq sizes x rand/meta thread levels)
+    #[arg(long)]
+    sweep: bool,
     /// Emit machine-readable JSON instead of a table
     #[arg(long)]
     json: bool,
@@ -42,6 +54,14 @@ impl Samples {
     }
     fn push(&mut self, nanos: u128) {
         self.0.push(nanos);
+    }
+    fn merge(all: Vec<Samples>) -> Samples {
+        let mut merged =
+            Samples(Vec::with_capacity(all.iter().map(|s| s.0.len()).sum()));
+        for samples in all {
+            merged.0.extend(samples.0);
+        }
+        merged
     }
     fn report(&self) -> Report {
         let mut values = self.0.clone();
@@ -88,6 +108,22 @@ fn random_seeded(index: u64) -> u64 {
     x.wrapping_mul(0x2545F4914F6CDD1D)
 }
 
+fn rand_file(target: &std::path::Path, thread: usize) -> std::path::PathBuf {
+    if thread == 0 {
+        target.join("bench-rand.dat")
+    } else {
+        target.join(format!("bench-rand-t{thread}.dat"))
+    }
+}
+
+fn rand_offsets(size_mib: u64) -> Vec<usize> {
+    let area = (size_mib as usize).max(1) * 1024 * 1024;
+    let iterations = 16_384usize;
+    (0..iterations)
+        .map(|index| (random_seeded(index as u64) as usize) % area)
+        .collect()
+}
+
 fn run_seq(target: &std::path::Path, size_mib: u64) -> (f64, f64) {
     let path = target.join("bench-seq.dat");
     let block = vec![0xA5u8; 1024 * 1024];
@@ -124,14 +160,11 @@ fn run_seq(target: &std::path::Path, size_mib: u64) -> (f64, f64) {
     )
 }
 
-fn run_rand(target: &std::path::Path, size_mib: u64, json: bool) -> (Samples, Samples) {
-    let path = target.join("bench-rand.dat");
+/// Write phase of the random workload for one thread (own file, own offsets).
+fn run_rand_write(target: &std::path::Path, size_mib: u64, thread: usize) -> Samples {
+    let path = rand_file(target, thread);
     let area = (size_mib as usize).max(1) * 1024 * 1024;
-    let iterations = 16_384usize;
-    let mut offsets = Vec::with_capacity(iterations);
-    for index in 0..iterations {
-        offsets.push((random_seeded(index as u64) as usize) % area);
-    }
+    let offsets = rand_offsets(size_mib);
 
     let mut file = OpenOptions::new()
         .read(true)
@@ -142,68 +175,215 @@ fn run_rand(target: &std::path::Path, size_mib: u64, json: bool) -> (Samples, Sa
         .expect("create rand file");
     file.set_len(area as u64).expect("resize rand file");
 
-    let mut block = [0u8; 4096];
-    let mut write_samples = Samples::new(iterations);
+    let block = [0u8; 4096];
+    let mut samples = Samples::new(offsets.len());
     for &offset in &offsets {
         let start = Instant::now();
         file.seek(SeekFrom::Start(offset as u64)).unwrap();
         file.write_all(&block).unwrap();
-        write_samples.push(start.elapsed().as_nanos());
+        samples.push(start.elapsed().as_nanos());
     }
     file.sync_all().ok();
+    samples
+}
 
-    let mut read_samples = Samples::new(iterations);
+/// Read phase of the random workload for one thread (same deterministic offsets).
+fn run_rand_read(target: &std::path::Path, size_mib: u64, thread: usize) -> Samples {
+    let path = rand_file(target, thread);
+    let offsets = rand_offsets(size_mib);
+    let mut file = File::open(&path).expect("open rand file");
+    let mut block = [0u8; 4096];
+    let mut samples = Samples::new(offsets.len());
     for &offset in &offsets {
         let start = Instant::now();
         file.seek(SeekFrom::Start(offset as u64)).unwrap();
         file.read_exact(&mut block).unwrap();
-        read_samples.push(start.elapsed().as_nanos());
+        samples.push(start.elapsed().as_nanos());
     }
     let _ = fs::remove_file(&path);
-    if json {
-        // keep samples out of stdout; caller prints JSON separately
-    }
-    (write_samples, read_samples)
+    samples
 }
 
-fn run_meta(target: &std::path::Path, count: usize) -> (Samples, Samples, Samples, Samples) {
-    let directory = target.join("bench-meta");
-    fs::create_dir_all(&directory).expect("create meta dir");
+/// Random workload across `threads` workers; returns merged per-op samples
+/// plus per-phase wall time (all workers, writes and reads separately).
+fn run_rand_threaded(
+    target: &std::path::Path,
+    size_mib: u64,
+    threads: usize,
+) -> (Samples, Samples, f64, f64) {
+    let threads = threads.max(1);
+    let start = Instant::now();
+    let writes: Vec<Samples> = std::thread::scope(|scope| {
+        (0..threads)
+            .map(|id| scope.spawn(move || run_rand_write(target, size_mib, id)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().expect("rand write worker"))
+            .collect()
+    });
+    let wall_write = start.elapsed().as_secs_f64();
 
-    let mut create_samples = Samples::new(count);
+    let start = Instant::now();
+    let reads: Vec<Samples> = std::thread::scope(|scope| {
+        (0..threads)
+            .map(|id| scope.spawn(move || run_rand_read(target, size_mib, id)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().expect("rand read worker"))
+            .collect()
+    });
+    let wall_read = start.elapsed().as_secs_f64();
+
+    (Samples::merge(writes), Samples::merge(reads), wall_write, wall_read)
+}
+
+fn meta_dir(target: &std::path::Path, thread: usize) -> std::path::PathBuf {
+    if thread == 0 {
+        target.join("bench-meta")
+    } else {
+        target.join(format!("bench-meta-t{thread}"))
+    }
+}
+
+fn meta_file(directory: &std::path::Path, index: usize) -> std::path::PathBuf {
+    directory.join(format!("f{index:05}.dat"))
+}
+
+/// Create phase: each thread fills its own directory with `count` small files.
+fn run_meta_create(target: &std::path::Path, count: usize, thread: usize) -> Samples {
+    let directory = meta_dir(target, thread);
+    fs::create_dir_all(&directory).expect("create meta dir");
     let payload = vec![0x42u8; 1024];
+    let mut samples = Samples::new(count);
     for index in 0..count {
         let start = Instant::now();
-        let file = File::create(directory.join(format!("f{index:05}.dat"))).expect("create");
+        let file = File::create(meta_file(&directory, index)).expect("create");
         let mut writer = BufWriter::new(file);
         writer.write_all(&payload).unwrap();
         writer.flush().unwrap();
         drop(writer);
-        create_samples.push(start.elapsed().as_nanos());
+        samples.push(start.elapsed().as_nanos());
     }
+    samples
+}
 
-    let mut stat_samples = Samples::new(count);
+fn run_meta_stat(target: &std::path::Path, count: usize, thread: usize) -> Samples {
+    let directory = meta_dir(target, thread);
+    let mut samples = Samples::new(count);
     for index in 0..count {
         let start = Instant::now();
-        let metadata = fs::metadata(directory.join(format!("f{index:05}.dat"))).expect("stat");
+        let metadata = fs::metadata(meta_file(&directory, index)).expect("stat");
         assert_eq!(metadata.len(), 1024);
-        stat_samples.push(start.elapsed().as_nanos());
+        samples.push(start.elapsed().as_nanos());
     }
+    samples
+}
 
-    let mut readdir_samples = Samples::new(1);
+fn run_meta_readdir(target: &std::path::Path, count: usize, thread: usize) -> Samples {
+    let directory = meta_dir(target, thread);
     let start = Instant::now();
     let entries = fs::read_dir(&directory).expect("readdir").count();
     assert_eq!(entries, count, "readdir entry count");
-    readdir_samples.push(start.elapsed().as_nanos());
+    let mut samples = Samples::new(1);
+    samples.push(start.elapsed().as_nanos());
+    samples
+}
 
-    let mut unlink_samples = Samples::new(count);
+fn run_meta_unlink(target: &std::path::Path, count: usize, thread: usize) -> Samples {
+    let directory = meta_dir(target, thread);
+    let mut samples = Samples::new(count);
     for index in 0..count {
         let start = Instant::now();
-        fs::remove_file(directory.join(format!("f{index:05}.dat"))).expect("unlink");
-        unlink_samples.push(start.elapsed().as_nanos());
+        fs::remove_file(meta_file(&directory, index)).expect("unlink");
+        samples.push(start.elapsed().as_nanos());
     }
     let _ = fs::remove_dir(&directory);
-    (create_samples, stat_samples, readdir_samples, unlink_samples)
+    samples
+}
+
+/// Metadata workload across `threads` workers in per-phase barrier steps;
+/// returns merged samples and per-phase wall time.
+#[allow(clippy::type_complexity)]
+fn run_meta_threaded(
+    target: &std::path::Path,
+    count: usize,
+    threads: usize,
+) -> (Samples, Samples, Samples, Samples, [f64; 4]) {
+    let threads = threads.max(1);
+    let phases: [fn(&std::path::Path, usize, usize) -> Samples; 4] = [
+        run_meta_create,
+        run_meta_stat,
+        run_meta_readdir,
+        run_meta_unlink,
+    ];
+    let mut merged: Vec<Samples> = Vec::with_capacity(4);
+    let mut walls = [0.0f64; 4];
+    for (phase, function) in phases.iter().enumerate() {
+        let start = Instant::now();
+        let results: Vec<Samples> = std::thread::scope(|scope| {
+            (0..threads)
+                .map(|id| scope.spawn(move || function(target, count, id)))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|handle| handle.join().expect("meta worker"))
+                .collect()
+        });
+        walls[phase] = start.elapsed().as_secs_f64();
+        merged.push(Samples::merge(results));
+    }
+    let mut iter = merged.into_iter();
+    (
+        iter.next().unwrap(),
+        iter.next().unwrap(),
+        iter.next().unwrap(),
+        iter.next().unwrap(),
+        walls,
+    )
+}
+
+#[derive(Debug, Clone)]
+struct Row {
+    name: &'static str,
+    #[allow(dead_code)]
+    unit: &'static str,
+    value: String,
+    mean: String,
+    p50: String,
+    p99: String,
+}
+
+fn record(
+    rows: &mut Vec<Row>,
+    json_rows: &mut Vec<serde_json_free::Row>,
+    name: &'static str,
+    unit: &'static str,
+    value: String,
+    report: Option<Report>,
+    threads: usize,
+    size_mib: u64,
+) {
+    json_rows.push(serde_json_free::Row {
+        workload: name.to_string(),
+        value: value.clone(),
+        count: report.map(|r| r.count).unwrap_or(0),
+        mean_ns: report.map(|r| r.mean_ns).unwrap_or(0),
+        p50_ns: report.map(|r| r.p50_ns).unwrap_or(0),
+        p99_ns: report.map(|r| r.p99_ns).unwrap_or(0),
+        threads,
+        size_mib,
+    });
+    if let Some(report) = report {
+        rows.push(Row {
+            name,
+            unit,
+            value,
+            mean: format_ns(report.mean_ns),
+            p50: format_ns(report.p50_ns),
+            p99: format_ns(report.p99_ns),
+        });
+    } else {
+        rows.push(Row { name, unit, value, mean: "-".to_string(), p50: "-".to_string(), p99: "-".to_string() });
+    }
 }
 
 fn main() {
@@ -211,41 +391,13 @@ fn main() {
     let run_all = arguments.workload == "all";
     fs::create_dir_all(&arguments.target).expect("target directory");
 
-    struct Row {
-        name: &'static str,
-        #[allow(dead_code)]
-        unit: &'static str,
-        value: String,
-        mean: String,
-        p50: String,
-        p99: String,
+    if arguments.sweep {
+        run_sweep(&arguments);
+        return;
     }
+
     let mut rows: Vec<Row> = Vec::new();
     let mut json_rows: Vec<serde_json_free::Row> = Vec::new();
-
-    let record = |rows: &mut Vec<Row>, json_rows: &mut Vec<serde_json_free::Row>,
-                      name: &'static str, unit: &'static str, value: String, report: Option<Report>| {
-        if let Some(report) = report {
-            json_rows.push(serde_json_free::Row {
-                name: name.to_string(),
-                value: value.clone(),
-                count: report.count,
-                mean_ns: report.mean_ns,
-                p50_ns: report.p50_ns,
-                p99_ns: report.p99_ns,
-            });
-            rows.push(Row {
-                name,
-                unit,
-                value,
-                mean: format_ns(report.mean_ns),
-                p50: format_ns(report.p50_ns),
-                p99: format_ns(report.p99_ns),
-            });
-        } else {
-            rows.push(Row { name, unit, value, mean: "-".to_string(), p50: "-".to_string(), p99: "-".to_string() });
-        }
-    };
 
     let run_seq_enabled = run_all || arguments.workload == "seq";
     let run_rand_enabled = run_all || arguments.workload == "rand";
@@ -253,54 +405,85 @@ fn main() {
 
     if run_seq_enabled {
         let (write_mibs, read_mibs) = run_seq(&arguments.target, arguments.seq_size_mib);
-        for (name, value) in [("seq-write", write_mibs), ("seq-read", read_mibs)] {
-            json_rows.push(serde_json_free::Row {
-                name: name.to_string(),
-                value: format!("{value:.1}"),
-                count: 0,
-                mean_ns: 0,
-                p50_ns: 0,
-                p99_ns: 0,
-            });
-        }
-        record(&mut rows, &mut json_rows, "seq-write", "MB/s", format!("{write_mibs:.1}"), None);
-        record(&mut rows, &mut json_rows, "seq-read", "MB/s", format!("{read_mibs:.1}"), None);
+        record(&mut rows, &mut json_rows, "seq-write", "MB/s", format!("{write_mibs:.1}"), None, 1, arguments.seq_size_mib);
+        record(&mut rows, &mut json_rows, "seq-read", "MB/s", format!("{read_mibs:.1}"), None, 1, arguments.seq_size_mib);
     }
     if run_rand_enabled {
-        let (writes, reads) = run_rand(&arguments.target, arguments.rand_size_mib, arguments.json);
+        let (writes, reads, wall_write, wall_read) =
+            run_rand_threaded(&arguments.target, arguments.rand_size_mib, arguments.threads);
         let write_report = writes.report();
         let read_report = reads.report();
-        let total_seconds = |report: &Report| report.mean_ns as f64 * report.count as f64 / 1e9;
-        let write_iops = {
-            let s = total_seconds(&write_report);
-            if s > 0.0 { write_report.count as f64 / s } else { 0.0 }
-        };
-        let read_iops = {
-            let s = total_seconds(&read_report);
-            if s > 0.0 { read_report.count as f64 / s } else { 0.0 }
-        };
-        record(&mut rows, &mut json_rows, "rand-write", "IOPS", format!("{write_iops:.0}"), Some(write_report));
-        record(&mut rows, &mut json_rows, "rand-read", "IOPS", format!("{read_iops:.0}"), Some(read_report));
+        let write_iops = write_report.count as f64 / wall_write.max(1e-9);
+        let read_iops = read_report.count as f64 / wall_read.max(1e-9);
+        record(&mut rows, &mut json_rows, "rand-write", "IOPS", format!("{write_iops:.0}"), Some(write_report), arguments.threads, arguments.rand_size_mib);
+        record(&mut rows, &mut json_rows, "rand-read", "IOPS", format!("{read_iops:.0}"), Some(read_report), arguments.threads, arguments.rand_size_mib);
     }
     if run_meta_enabled {
-        let (creates, stats, readdir, unlinks) = run_meta(&arguments.target, arguments.meta_count);
-        let qps = |report: &Report| -> f64 {
-            let total_seconds = report.mean_ns as f64 * report.count as f64 / 1e9;
-            if total_seconds > 0.0 { report.count as f64 / total_seconds } else { 0.0 }
-        };
-        record(&mut rows, &mut json_rows, "meta-create", "QPS", format!("{:.0}", qps(&creates.report())), Some(creates.report()));
-        record(&mut rows, &mut json_rows, "meta-stat", "QPS", format!("{:.0}", qps(&stats.report())), Some(stats.report()));
-        record(&mut rows, &mut json_rows, "meta-readdir", "QPS", format!("{:.0}", qps(&readdir.report())), Some(readdir.report()));
-        record(&mut rows, &mut json_rows, "meta-unlink", "QPS", format!("{:.0}", qps(&unlinks.report())), Some(unlinks.report()));
+        let (creates, stats, readdir, unlinks, walls) =
+            run_meta_threaded(&arguments.target, arguments.meta_count, arguments.threads);
+        let names = ["meta-create", "meta-stat", "meta-readdir", "meta-unlink"];
+        let reports = [creates.report(), stats.report(), readdir.report(), unlinks.report()];
+        for ((name, report), wall) in names.iter().zip(reports).zip(walls) {
+            let qps = report.count as f64 / wall.max(1e-9);
+            record(
+                &mut rows,
+                &mut json_rows,
+                name,
+                "QPS",
+                format!("{qps:.0}"),
+                Some(report),
+                arguments.threads,
+                arguments.meta_count as u64,
+            );
+        }
     }
 
-    if arguments.json {
+    emit(&arguments.json, rows, json_rows);
+}
+
+/// Full sweep matrix; always emits JSON with dimension fields.
+fn run_sweep(arguments: &Arguments) {
+    let mut json_rows: Vec<serde_json_free::Row> = Vec::new();
+
+    for size in [1u64, 8, 32, 128] {
+        let (write_mibs, read_mibs) = run_seq(&arguments.target, size);
+        record(&mut Vec::new(), &mut json_rows, "seq-write", "MB/s", format!("{write_mibs:.1}"), None, 1, size);
+        record(&mut Vec::new(), &mut json_rows, "seq-read", "MB/s", format!("{read_mibs:.1}"), None, 1, size);
+    }
+
+    for threads in [1usize, 2, 4, 8] {
+        let (writes, reads, wall_write, wall_read) =
+            run_rand_threaded(&arguments.target, 64, threads);
+        let write_report = writes.report();
+        let read_report = reads.report();
+        let write_iops = write_report.count as f64 / wall_write.max(1e-9);
+        let read_iops = read_report.count as f64 / wall_read.max(1e-9);
+        record(&mut Vec::new(), &mut json_rows, "rand-write", "IOPS", format!("{write_iops:.0}"), Some(write_report), threads, 64);
+        record(&mut Vec::new(), &mut json_rows, "rand-read", "IOPS", format!("{read_iops:.0}"), Some(read_report), threads, 64);
+    }
+
+    for threads in [1usize, 2, 4, 8] {
+        let (creates, stats, readdir, unlinks, walls) =
+            run_meta_threaded(&arguments.target, 1000, threads);
+        let names = ["meta-create", "meta-stat", "meta-readdir", "meta-unlink"];
+        let reports = [creates.report(), stats.report(), readdir.report(), unlinks.report()];
+        for ((name, report), wall) in names.iter().zip(reports).zip(walls) {
+            let qps = report.count as f64 / wall.max(1e-9);
+            record(&mut Vec::new(), &mut json_rows, name, "QPS", format!("{qps:.0}"), Some(report), threads, 1000);
+        }
+    }
+
+    emit(&true, Vec::new(), json_rows);
+}
+
+fn emit(as_json: &bool, rows: Vec<Row>, json_rows: Vec<serde_json_free::Row>) {
+    if *as_json {
         println!("[");
         for (index, row) in json_rows.iter().enumerate() {
             let comma = if index + 1 == json_rows.len() { "" } else { "," };
             println!(
-                "  {{\"name\":\"{}\",\"value\":\"{}\",\"count\":{},\"mean_ns\":{},\"p50_ns\":{},\"p99_ns\":{}}}{comma}",
-                row.name, row.value, row.count, row.mean_ns, row.p50_ns, row.p99_ns
+                "  {{\"name\":\"{}\",\"value\":\"{}\",\"count\":{},\"mean_ns\":{},\"p50_ns\":{},\"p99_ns\":{},\"threads\":{},\"size_mib\":{}}}{comma}",
+                row.workload, row.value, row.count, row.mean_ns, row.p50_ns, row.p99_ns, row.threads, row.size_mib
             );
         }
         println!("]");
@@ -319,12 +502,15 @@ fn main() {
 }
 
 mod serde_json_free {
+    #[allow(dead_code)]
     pub struct Row {
-        pub name: String,
+        pub workload: String,
         pub value: String,
         pub count: usize,
         pub mean_ns: u128,
         pub p50_ns: u128,
         pub p99_ns: u128,
+        pub threads: usize,
+        pub size_mib: u64,
     }
 }
