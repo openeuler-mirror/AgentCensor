@@ -129,7 +129,7 @@ int handle_sched_process_fork(struct bpf_raw_tracepoint_args *ctx) {
     __u64 *trace_id = lookup_trace_for_context_pid(
         context_parent_pid, &parent_pid, &parent_tid, &lookup_flags);
     struct censorscope_trace_binding child_binding = {};
-    struct censorscope_event event = {};
+    struct censorscope_event *event;
     __u32 child_kernel_pid = child_host_pid;
 
     if (trace_id) {
@@ -172,22 +172,27 @@ int handle_sched_process_fork(struct bpf_raw_tracepoint_args *ctx) {
             &trace_bindings, &child_kernel_pid, &child_binding, BPF_ANY) != 0) {
         return BPF_STATUS_OK;
     }
-    init_event(&event, PROC_FORK, parent_pid, inherited_trace_id);
+    event = scratch_event();
+    if (!event) {
+        record_loss(LOSS_COUNTER_PROCESS);
+        return BPF_STATUS_ERROR;
+    }
+    init_event(event, PROC_FORK, parent_pid, inherited_trace_id);
     /* The child inherits the harness environment at fork.  Copy the
      * parent's captured identity immediately so even a first-event TLS
      * uprobe is attributable before sched_process_exec promotes the binding. */
-    cache_session(child_kernel_pid, event.session);
-    cache_call_id(child_kernel_pid, event.call_id);
-    event.aux = 0;
-    event.reserved = PROC_FORK_CHILD_HOST_ONLY;
+    cache_session(child_kernel_pid, event->session);
+    cache_call_id(child_kernel_pid, event->call_id);
+    event->aux = 0;
+    event->reserved = PROC_FORK_CHILD_HOST_ONLY;
     if (lookup_flags & TRACE_LOOKUP_FLAG_HOST_FALLBACK) {
-        event.reserved |= PROC_FORK_PARENT_HOST_ONLY;
+        event->reserved |= PROC_FORK_PARENT_HOST_ONLY;
     }
-    event.host_pid = parent_host_pid;
-    event.aux_host_pid = child_host_pid;
-    event.pid_generation = parent_start_ns;
-    event.aux_generation = child_start_boottime_ns;
-    return emit_event(ctx, &event, LOSS_COUNTER_PROCESS);
+    event->host_pid = parent_host_pid;
+    event->aux_host_pid = child_host_pid;
+    event->pid_generation = parent_start_ns;
+    event->aux_generation = child_start_boottime_ns;
+    return emit_event(ctx, event, LOSS_COUNTER_PROCESS);
 }
 
 SEC("tracepoint/sched/sched_process_exec")
@@ -259,7 +264,7 @@ int handle_sched_process_exit(struct sched_process_exit_ctx *ctx) {
     __u32 context_pid = (__u32)ctx->pid;
     __u32 host_pid = kernel_pid_tgid >> 32;
     __u32 host_tid = (__u32)kernel_pid_tgid;
-    struct censorscope_event event;
+    struct censorscope_event *event;
     struct censorscope_trace_binding *binding;
 
     trace_id =
@@ -293,9 +298,15 @@ int handle_sched_process_exit(struct sched_process_exit_ctx *ctx) {
         }
         return BPF_STATUS_OK;
     }
-    init_event(&event, PROC_EXIT, pid, *trace_id);
-    attach_exit_code(&event, pid_tgid);
-    emit_event(ctx, &event, LOSS_COUNTER_PROCESS);
+    event = scratch_event();
+    if (event) {
+        init_event(event, PROC_EXIT, pid, *trace_id);
+        attach_exit_code(event, pid_tgid);
+        emit_event(ctx, event, LOSS_COUNTER_PROCESS);
+    } else {
+        record_loss(LOSS_COUNTER_PROCESS);
+        bpf_map_delete_elem(&pending_exit_ops, &pid_tgid);
+    }
     bpf_map_delete_elem(&trace_bindings, &pid);
     if (host_pid && host_pid != pid) {
         bpf_map_delete_elem(&trace_bindings, &host_pid);
@@ -321,17 +332,22 @@ int handle_signal_generate(struct signal_generate_ctx *ctx) {
     __u32 tid = 0;
     __u32 lookup_flags = 0;
     __u64 *trace_id = lookup_current_trace(&pid, &tid, &lookup_flags);
-    struct censorscope_event event = {};
+    struct censorscope_event *event;
 
     if (!pid || !trace_id) {
         return BPF_STATUS_OK;
     }
-    init_event(&event, EVENT_SIGNAL, pid, *trace_id);
-    event.result = ctx->signal_result;
-    event.fd = (__u32)ctx->sig;
-    event.reserved = (__u32)ctx->group;
-    event.requested_size = (__u64)ctx->pid;
-    return emit_event(ctx, &event, LOSS_COUNTER_PROCESS);
+    event = scratch_event();
+    if (!event) {
+        record_loss(LOSS_COUNTER_PROCESS);
+        return BPF_STATUS_ERROR;
+    }
+    init_event(event, EVENT_SIGNAL, pid, *trace_id);
+    event->result = ctx->signal_result;
+    event->fd = (__u32)ctx->sig;
+    event->reserved = (__u32)ctx->group;
+    event->requested_size = (__u64)ctx->pid;
+    return emit_event(ctx, event, LOSS_COUNTER_PROCESS);
 }
 
 SEC("tracepoint/syscalls/sys_enter_connect")

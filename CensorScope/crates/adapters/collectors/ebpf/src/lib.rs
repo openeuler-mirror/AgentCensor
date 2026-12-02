@@ -44,6 +44,8 @@ use crate::tls_resolver::{TlsDirection, TlsProbePoint};
 
 const SESSION_LEN: usize = 128;
 const CALL_ID_LEN: usize = 128;
+const CONTEXT_ENV_RULE_SIZE: usize = 80;
+const CONTEXT_ENV_CONFIG_SIZE: usize = 4 + MAX_CONTEXT_ENV_RULES * CONTEXT_ENV_RULE_SIZE;
 const PROCESS_EVENT_SIZE: usize = 72 + SESSION_LEN + CALL_ID_LEN;
 const EXEC_FILENAME_MAX: usize = 512;
 const EXEC_ARG_MAX: usize = 16;

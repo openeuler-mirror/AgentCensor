@@ -449,6 +449,14 @@ struct {
     __type(value, struct censorscope_env_scratch);
 } env_scratch SEC(".maps");
 
+/* Lifecycle and IPC events must leave stack space for context discovery. */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct censorscope_event);
+} event_scratch SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 1);
@@ -645,26 +653,46 @@ struct censorscope_env_scan {
     __u32 call_profile;
 };
 
+struct censorscope_context_env_match {
+    struct censorscope_env_scratch *scratch;
+    struct censorscope_context_env_rule *rule;
+    __u32 matched;
+};
+
+static __noinline long compare_context_env_byte(__u32 index, void *context) {
+    struct censorscope_context_env_match *match = context;
+    if (index >= CONTEXT_ENV_NAME_LEN ||
+        match->scratch->value[index] != match->rule->name[index]) {
+        match->matched = 0;
+        return 1;
+    }
+    return 0;
+}
+
 static __noinline int context_env_match(
     struct censorscope_env_scratch *scratch,
     long entry_size,
     struct censorscope_context_env_rule *rule,
     __u32 *value_offset) {
-    if (!rule->name_len || rule->name_len >= CONTEXT_ENV_NAME_LEN ||
-        rule->name_len + 1 >= entry_size || rule->kind == 0 ||
+    __u32 name_len = rule->name_len;
+    if (!name_len || name_len >= CONTEXT_ENV_NAME_LEN ||
+        name_len + 1 >= entry_size || rule->kind == 0 ||
         rule->kind > CONTEXT_ENV_CALL || !rule->profile_id ||
         rule->profile_id > MAX_CONTEXT_ENV_RULES)
         return 0;
-#pragma clang loop unroll(disable)
-    for (__u32 i = 0; i < CONTEXT_ENV_NAME_LEN; i++) {
-        if (i >= rule->name_len)
-            break;
-        if (scratch->value[i] != rule->name[i])
-            return 0;
-    }
-    if (scratch->value[rule->name_len] != '=')
+    struct censorscope_context_env_match match = {
+        .scratch = scratch,
+        .rule = rule,
+        .matched = 1,
+    };
+    /* A helper-bounded comparison avoids multiplying verifier states across
+     * the environment scan, rule scan, and name bytes. */
+    if (bpf_loop(name_len, compare_context_env_byte, &match, 0) < 0 ||
+        !match.matched)
         return 0;
-    *value_offset = rule->name_len + 1;
+    if (scratch->value[name_len] != '=')
+        return 0;
+    *value_offset = name_len + 1;
     return 1;
 }
 
@@ -823,6 +851,11 @@ static __always_inline int emit_event(void *ctx, struct censorscope_event *event
         record_loss(loss_class);
     }
     return result;
+}
+
+static __always_inline struct censorscope_event *scratch_event(void) {
+    __u32 zero = 0;
+    return bpf_map_lookup_elem(&event_scratch, &zero);
 }
 
 static __always_inline int
@@ -1131,7 +1164,7 @@ emit_pending_ipc_op(struct trace_event_raw_sys_exit *ctx) {
     __u64 pid_tgid = ((__u64)tgid << 32) | tid;
     struct censorscope_pending_ipc_op *op =
         bpf_map_lookup_elem(&pending_ipc_ops, &pid_tgid);
-    struct censorscope_event event = {};
+    struct censorscope_event *event;
     __s32 pair[2] = {};
     if (!trace_id || !op) {
         return BPF_STATUS_OK;
@@ -1142,13 +1175,19 @@ emit_pending_ipc_op(struct trace_event_raw_sys_exit *ctx) {
         bpf_map_delete_elem(&pending_ipc_ops, &pid_tgid);
         return BPF_STATUS_OK;
     }
-    init_event(&event, EVENT_IPC, tgid, op->trace_id);
-    event.aux = op->operation;
-    event.fd = (__u32)pair[0];
-    event.reserved = (__u32)pair[1];
-    event.requested_size = op->domain;
-    event.result = (__s32)ctx->ret;
-    emit_event(ctx, &event, LOSS_COUNTER_IPC);
+    event = scratch_event();
+    if (!event) {
+        record_loss(LOSS_COUNTER_IPC);
+        bpf_map_delete_elem(&pending_ipc_ops, &pid_tgid);
+        return BPF_STATUS_ERROR;
+    }
+    init_event(event, EVENT_IPC, tgid, op->trace_id);
+    event->aux = op->operation;
+    event->fd = (__u32)pair[0];
+    event->reserved = (__u32)pair[1];
+    event->requested_size = op->domain;
+    event->result = (__s32)ctx->ret;
+    emit_event(ctx, event, LOSS_COUNTER_IPC);
     bpf_map_delete_elem(&pending_ipc_ops, &pid_tgid);
     return BPF_STATUS_OK;
 }
