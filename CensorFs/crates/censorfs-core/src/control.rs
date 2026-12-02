@@ -8,7 +8,13 @@ use crate::CensorFs;
 use prost::Message;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(target_os = "linux")]
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -957,13 +963,11 @@ impl ControlServer {
     }
 
     pub fn run(self) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixListener;
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         if self.socket_path.exists() {
-            if std::os::unix::net::UnixStream::connect(&self.socket_path).is_ok() {
+            if UnixStream::connect(&self.socket_path).is_ok() {
                 return Err(CensorFsError::new(
                     ErrorCode::StateChanged,
                     "control socket is already active",
@@ -971,8 +975,10 @@ impl ControlServer {
             }
             std::fs::remove_file(&self.socket_path)?;
         }
-        let listener = UnixListener::bind(&self.socket_path)?;
-        std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o660))?;
+        // Bind inside a private staging directory and publish atomically: the
+        // socket never sits at its final path with 0777 & ~umask permissions
+        // nor is it ever overwritten by a file that appeared concurrently.
+        let listener = bind_control_socket(&self.socket_path)?;
         for stream in listener.incoming() {
             let stream = stream?;
             let dispatcher = Arc::clone(&self.dispatcher);
@@ -982,6 +988,106 @@ impl ControlServer {
         }
         Ok(())
     }
+}
+
+/// A unique private directory that stages the control socket until it is
+/// published. Binding inside a freshly created 0700 directory keeps the
+/// listener unreachable by other local users until its 0660 mode has been
+/// applied, regardless of the process umask.
+#[cfg(target_os = "linux")]
+struct ControlStagingDir {
+    path: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+impl ControlStagingDir {
+    fn create(parent: &Path) -> std::io::Result<Self> {
+        for _ in 0..32 {
+            let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".cfs-{}-{sequence}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "unable to allocate a unique staging directory under {}",
+                parent.display()
+            ),
+        ))
+    }
+
+    fn socket_path(&self) -> PathBuf {
+        self.path.join("socket")
+    }
+
+    /// Best-effort cleanup; the socket may already have been renamed away.
+    fn remove(&self) {
+        let _ = std::fs::remove_file(self.socket_path());
+        let _ = std::fs::remove_dir(&self.path);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ControlStagingDir {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// Atomically publishes the staged socket onto its configured path.
+///
+/// RENAME_NOREPLACE guarantees the configured path either does not exist yet
+/// and receives the fully configured socket, or already exists and is left
+/// untouched (the rename fails instead of overwriting a concurrent file).
+#[cfg(target_os = "linux")]
+fn publish_staged_socket(staged: &Path, target: &Path) -> std::io::Result<()> {
+    let staged = std::ffi::CString::new(staged.as_os_str().as_encoded_bytes())
+        .map_err(|_| std::io::Error::other("staged socket path contains NUL"))?;
+    let target = std::ffi::CString::new(target.as_os_str().as_encoded_bytes())
+        .map_err(|_| std::io::Error::other("socket path contains NUL"))?;
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            staged.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Binds the control listener inside a private staging directory, applies the
+/// 0660 mode there, and only then atomically publishes it at `path`, instead
+/// of the previous bind-then-chmod sequence under the process umask.
+#[cfg(target_os = "linux")]
+fn bind_control_socket(path: &Path) -> Result<UnixListener> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let staging = ControlStagingDir::create(parent)?;
+    let staged_socket = staging.socket_path();
+    let listener = UnixListener::bind(&staged_socket)?;
+    if let Err(error) =
+        std::fs::set_permissions(&staged_socket, std::fs::Permissions::from_mode(0o660))
+            .and_then(|()| publish_staged_socket(&staged_socket, path))
+    {
+        drop(listener);
+        return Err(CensorFsError::from(error));
+    }
+    Ok(listener)
 }
 
 #[cfg(target_os = "linux")]
@@ -1286,5 +1392,43 @@ mod tests {
             ..Default::default()
         };
         assert!(write_frame(Vec::new(), &oversized).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    mod control_socket_tests {
+        use super::*;
+        use std::os::unix::fs::FileTypeExt;
+
+        #[test]
+        fn bind_control_socket_publishes_0660_without_staging_leftovers() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("control.sock");
+            let listener = bind_control_socket(&path).unwrap();
+
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            assert!(metadata.file_type().is_socket());
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+
+            // Only the published socket may remain; staging directories must
+            // be cleaned up even on the success path.
+            for entry in std::fs::read_dir(directory.path()).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                assert_eq!(name, "control.sock");
+            }
+            drop(listener);
+        }
+
+        #[test]
+        fn publish_never_overwrites_a_concurrent_file() {
+            let directory = tempfile::tempdir().unwrap();
+            let staged = directory.path().join("staged.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&staged).unwrap();
+            let target = directory.path().join("control.sock");
+            std::fs::write(&target, b"concurrent file").unwrap();
+
+            let error = publish_staged_socket(&staged, &target).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&target).unwrap(), b"concurrent file");
+        }
     }
 }
