@@ -70,6 +70,8 @@ const TLS_EVENT_SIZE: usize = PROCESS_EVENT_SIZE + 48 + TLS_PAYLOAD_MAX;
 /// Bound one userspace drain so decoding and spooling cannot monopolize the
 /// collector thread while the kernel ring buffer is receiving new events.
 const MAX_EVENTS_PER_POLL: usize = 1024;
+const CONTEXT_ENV_RULE_SIZE: usize = 80;
+const CONTEXT_ENV_CONFIG_SIZE: usize = 4 + MAX_CONTEXT_ENV_RULES * CONTEXT_ENV_RULE_SIZE;
 const MAX_LIBBPF_WARNING_BYTES: usize = 64 * 1024;
 
 thread_local! {
