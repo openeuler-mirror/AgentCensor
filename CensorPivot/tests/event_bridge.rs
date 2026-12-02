@@ -13,8 +13,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[test]
 fn uncorrelated_events_do_not_block_correlated_delivery() -> Result<(), Box<dyn std::error::Error>>
 {
-    let temporary = tempfile::tempdir()?;
-    let guard_socket = temporary.path().join("guard.sock");
+    let temporary = tempfile::tempdir_in("/tmp")?;
+    // The event ingress shares the staged binder with the control server.
+    let padding =
+        107 - temporary.path().as_os_str().as_encoded_bytes().len() - "/guard.sock".len() - 1;
+    let guard_directory = temporary.path().join("p".repeat(padding));
+    std::fs::create_dir(&guard_directory)?;
+    let guard_socket = guard_directory.join("guard.sock");
+    assert_eq!(guard_socket.as_os_str().as_encoded_bytes().len(), 107);
     let scope_socket = temporary.path().join("scope.sock");
     let scope = UnixListener::bind(&scope_socket)?;
     let registry = Arc::new(EventRegistry::default());
