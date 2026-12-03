@@ -1066,7 +1066,10 @@ impl TicketRuntime {
             self.freeze_cv.wait_for(&mut wait, deadline - now);
         }
         drop(wait);
-        self.sync_private_state()?;
+        if let Err(error) = self.sync_private_state() {
+            self.meta.write().state = TicketState::Open;
+            return Err(error);
+        }
         Ok(self.overlay.read().clone())
     }
 }

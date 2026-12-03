@@ -1504,6 +1504,72 @@ fn failed_fsync_retains_pending_data_for_retry() {
 }
 
 #[test]
+fn failed_prepare_retains_pending_data_and_allows_retry() {
+    let (_root, fs, initial) = initialize();
+    let (_tx, ticket) = begin_ticket(&fs, "main");
+    let view = ticket.view.view_id;
+    fs.view_engine()
+        .write_file(view, path("shared.txt"), b"first")
+        .unwrap();
+    fs.view_engine()
+        .write_file(view, path("second.txt"), b"second")
+        .unwrap();
+    fs.persistence().fault().reset(1);
+    let request = RequestId::new();
+
+    let error = fs
+        .prepare_ticket(request, ticket.ticket.ticket_id, Duration::from_secs(1))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::IoError);
+    for (name, expected) in [
+        ("shared.txt", b"first".as_slice()),
+        ("second.txt", b"second".as_slice()),
+    ] {
+        assert_eq!(
+            fs.view_engine().read_file(view, &path(name)).unwrap(),
+            expected
+        );
+    }
+
+    let prepared = fs
+        .prepare_ticket(request, ticket.ticket.ticket_id, Duration::from_secs(1))
+        .unwrap();
+    let candidate = fs
+        .open_candidate_view(prepared.candidate.candidate_id, 1000, 1000)
+        .unwrap();
+    for (name, expected) in [
+        ("shared.txt", b"first".as_slice()),
+        ("second.txt", b"second".as_slice()),
+    ] {
+        assert_eq!(
+            fs.view_engine()
+                .read_file(candidate.view_id, &path(name))
+                .unwrap(),
+            expected
+        );
+    }
+    fs.publish(
+        RequestId::new(),
+        prepared.candidate.candidate_id,
+        "approve",
+        initial,
+    )
+    .unwrap();
+    let published = fs.open_branch_view(&branch("main"), 1000, 1000).unwrap();
+    for (name, expected) in [
+        ("shared.txt", b"first".as_slice()),
+        ("second.txt", b"second".as_slice()),
+    ] {
+        assert_eq!(
+            fs.view_engine()
+                .read_file(published.view_id, &path(name))
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn fsync_durability_equivalence() {
     let (_root, fs, head) = initialize();
     let (_tx, ticket) = begin_ticket(&fs, "main");
