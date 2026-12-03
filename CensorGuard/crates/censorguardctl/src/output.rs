@@ -404,7 +404,7 @@ fn remedy(component: &str) -> &'static str {
         "bpf_object" => "Rebuild and install the BPF object: make bpf, then make setup.",
         "kernel_btf" => "Use a kernel with CONFIG_DEBUG_INFO_BTF and /sys/kernel/btf/vmlinux.",
         "bpf_lsm" => "Enable bpf in the kernel LSM boot parameters, then reboot.",
-        "daemon" => "Start the service; inspect journalctl -u censorguardd -n 30 if it fails.",
+        "daemon" => "Check journalctl -u censorguardd -u agentcensord -n 30 and use the running service's config.",
         "hooks" => "Inspect the daemon journal for BPF attachment errors.",
         "grpc" => "Check daemon.spawn_grpc and grpc_bin, then restart censorguardd.",
         "state" => "Check daemon.state_dir and the daemon journal for persistence errors.",
