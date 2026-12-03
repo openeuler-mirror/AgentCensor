@@ -1747,7 +1747,14 @@ impl ViewEngine {
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.shared();
         let size = {
-            buffer.write().resize(size, 0);
+            let mut data = buffer.write();
+            if size > data.len() {
+                let additional = size - data.len();
+                data.try_reserve_exact(additional).map_err(|_| {
+                    CensorFsError::new(ErrorCode::NoSpace, "file size exceeds available memory")
+                })?;
+            }
+            data.resize(size, 0);
             size
         };
         if linked {
@@ -1923,6 +1930,12 @@ impl ViewEngine {
         let mut data = self.read_file(view_id, &path)?;
         let size = usize::try_from(size)
             .map_err(|_| CensorFsError::bad_request("file size exceeds address space"))?;
+        if size > data.len() {
+            let additional = size - data.len();
+            data.try_reserve_exact(additional).map_err(|_| {
+                CensorFsError::new(ErrorCode::NoSpace, "file size exceeds available memory")
+            })?;
+        }
         data.resize(size, 0);
         self.write_file(view_id, path, &data)
     }

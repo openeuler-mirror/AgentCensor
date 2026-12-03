@@ -1570,6 +1570,43 @@ fn failed_prepare_retains_pending_data_and_allows_retry() {
 }
 
 #[test]
+fn oversized_truncate_returns_error_without_modifying_files() {
+    let (_root, fs, _initial) = initialize();
+    let (_tx, ticket) = begin_ticket(&fs, "main");
+    let view = ticket.view.view_id;
+    let handle = fs
+        .view_engine()
+        .open_file(view, &path("shared.txt"), true)
+        .unwrap();
+
+    let path_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fs.view_engine()
+            .truncate(view, path("dir/keep.txt"), u64::MAX)
+    }));
+    let handle_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fs.view_engine().truncate_handle(view, handle, u64::MAX)
+    }));
+    for result in [path_result, handle_result] {
+        let error = result
+            .expect("oversized truncate panicked")
+            .expect_err("oversized truncate unexpectedly succeeded");
+        assert_eq!(error.code, ErrorCode::NoSpace);
+    }
+    assert_eq!(
+        fs.view_engine()
+            .read_file(view, &path("shared.txt"))
+            .unwrap(),
+        b"initial"
+    );
+    assert_eq!(
+        fs.view_engine()
+            .read_file(view, &path("dir/keep.txt"))
+            .unwrap(),
+        b"keep"
+    );
+}
+
+#[test]
 fn fsync_durability_equivalence() {
     let (_root, fs, head) = initialize();
     let (_tx, ticket) = begin_ticket(&fs, "main");
