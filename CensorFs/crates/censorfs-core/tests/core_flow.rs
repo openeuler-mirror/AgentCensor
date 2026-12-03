@@ -1483,6 +1483,27 @@ fn bg_flush_overwrite_fallback() {
 }
 
 #[test]
+fn failed_fsync_retains_pending_data_for_retry() {
+    let (_root, fs, _initial) = initialize();
+    let (_tx, ticket) = begin_ticket(&fs, "main");
+    let view = ticket.view.view_id;
+    fs.view_engine()
+        .write_file(view, path("shared.txt"), b"not-lost")
+        .unwrap();
+    fs.persistence().fault().reset(1);
+
+    let error = fs.view_engine().fsync(view, &path("shared.txt")).unwrap_err();
+    assert_eq!(error.code, ErrorCode::IoError);
+    fs.view_engine().fsync(view, &path("shared.txt")).unwrap();
+    assert_eq!(
+        fs.view_engine()
+            .read_file(view, &path("shared.txt"))
+            .unwrap(),
+        b"not-lost"
+    );
+}
+
+#[test]
 fn fsync_durability_equivalence() {
     let (_root, fs, head) = initialize();
     let (_tx, ticket) = begin_ticket(&fs, "main");
