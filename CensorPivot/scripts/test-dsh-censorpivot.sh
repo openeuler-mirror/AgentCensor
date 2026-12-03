@@ -8,6 +8,20 @@ trap 'rm -rf -- "$output"' EXIT
 node --test "$root/plugins/dsh-censorpivot/test/composition.test.mjs"
 bash -n "$root/scripts/package-dsh-censorpivot.sh"
 bash -n "$root/scripts/install-dsh-censorpivot.sh"
+# Reject a different host before touching either profile, even when invoked directly.
+cat > "$output/other-dsh" <<'SH'
+#!/usr/bin/env bash
+[[ $1 == --version ]] || exit 1
+echo 0.2.2-rc.10
+SH
+chmod +x "$output/other-dsh"
+if DSH_BIN="$output/other-dsh" DSH_HOME="$output/unused-home" \
+   "$root/scripts/install-dsh-censorpivot.sh" "$output/unused-packages" >"$output/preflight.log" 2>&1; then
+  exit 1
+fi
+grep -Fq 'requires DeepSeek Harness 0.2.2-rc.1' "$output/preflight.log"
+test ! -e "$output/unused-home"
+test ! -e "$output/unused-packages"
 DSH_PNPM_STORE_DIR="$output/pnpm-store" \
   "$root/scripts/package-dsh-censorpivot.sh" "$output/packages"
 

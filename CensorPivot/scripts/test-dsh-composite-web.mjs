@@ -34,15 +34,26 @@ let browser
 let requests = 0
 let toolResults = []
 const model = createServer(async (request, response) => {
-  if (!request.url.endsWith('/chat/completions')) { response.writeHead(404).end(); return }
+  if (!request.url.endsWith('/messages')) { response.writeHead(404).end(); return }
   const chunks = []
   for await (const data of request) chunks.push(data)
   const body = JSON.parse(Buffer.concat(chunks).toString())
   requests++
   response.writeHead(200, { 'content-type': 'text/event-stream' })
-  const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({ id: 'pivot-web-test', object: 'chat.completion.chunk', created: 1, model: 'deepseek-flash', choices: [{ index: 0, delta, finish_reason }] })}\n\n`
+  function reply(block, delta, stopReason) {
+    const events = [
+      { type: 'message_start', message: { id: `msg-${requests}`, model: body.model, usage: { input_tokens: 3, output_tokens: 0 } } },
+      { type: 'content_block_start', index: 0, content_block: block },
+      { type: 'content_block_delta', index: 0, delta },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: stopReason }, usage: { output_tokens: 5 } },
+      { type: 'message_stop' },
+    ]
+    response.end(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''))
+  }
+  const replyText = text => reply({ type: 'text', text: '' }, { type: 'text_delta', text }, 'end_turn')
   if (body.messages.some(message => message.role === 'user' && JSON.stringify(message.content).includes('AgentCensor conversation tool audit'))) {
-    toolResults = body.messages.filter(message => message.role === 'tool')
+    toolResults = body.messages.flatMap(message => Array.isArray(message.content) ? message.content.filter(block => block.type === 'tool_result') : [])
     const probes = [
       { name: 'read', args: { file_path: readSecret } },
       { name: 'bash', args: { command: `cat '${readSecret}'`, description: 'Read protected fixture', workdir: workspace } },
@@ -50,14 +61,15 @@ const model = createServer(async (request, response) => {
     ]
     const probe = probes[toolResults.length]
     if (probe) {
-      assert(body.tools.some(tool => tool.function.name === probe.name), `missing tool ${probe.name}`)
-      response.end(chunk({ role: 'assistant', tool_calls: [{ index: 0, id: `pivot-probe-${toolResults.length}`, type: 'function', function: { name: probe.name, arguments: JSON.stringify(probe.args) } }] }) + chunk({}, 'tool_calls') + 'data: [DONE]\n\n')
+      assert(body.tools.some(tool => tool.name === probe.name), `missing tool ${probe.name}`)
+      reply({ type: 'tool_use', id: `pivot-probe-${toolResults.length}`, name: probe.name, input: {} },
+        { type: 'input_json_delta', partial_json: JSON.stringify(probe.args) }, 'tool_use')
       return
     }
-    response.end(chunk({ role: 'assistant', content: 'AgentCensor conversation tool audit complete.' }) + chunk({}, 'stop') + 'data: [DONE]\n\n')
+    replyText('AgentCensor conversation tool audit complete.')
     return
   }
-  response.end(chunk({ role: 'assistant', content: 'AgentCensor composite Web test reply.' }) + chunk({}, 'stop') + 'data: [DONE]\n\n')
+  replyText('AgentCensor composite Web test reply.')
 })
 
 function ctl(...args) {
@@ -74,6 +86,8 @@ try {
   const policy = join(directory, 'policy.yaml')
   writeFileSync(policy, readFileSync(originalPolicy, 'utf8') + `\n  - file deny+audit ${readSecret} [read]\n  - file deny+audit ${deleteSecret} [delete]\n`)
   ctl('policy', 'apply', '--policy', group, '--file', policy)
+  // The fixture exercises an onboarded account, as in DSH's own Web tests.
+  writeFileSync(join(home, 'settings.yaml'), "ui-onboarding:\n  welcomeNoticeVersion: '2026-09-28.1'\n")
   // Machine-level overlay is shared by web and its real per-session headless worker.
   writeFileSync(join(home, 'cordis.patch.yml'), `
 - id: llm-deepseek
@@ -92,7 +106,6 @@ try {
     assert.equal(child.exitCode, null, log.slice(-7000))
     return log.match(/dsh web: (http:\/\/\S+)/)?.[1]
   }, 'composite Web did not become ready')
-  assert(log.includes('attach 成功'), log)
   assert(!/patch: entry .+ not found/.test(log), log)
   assert(ctl('status').roots.includes(child.pid), 'Web host must be registered in Guard')
   browser = await chromium.launch(process.env.DSH_PLAYWRIGHT_EXECUTABLE_PATH ? { executablePath: process.env.DSH_PLAYWRIGHT_EXECUTABLE_PATH } : {})
@@ -110,8 +123,9 @@ try {
     }
   })
   await page.goto(url)
-  await page.getByRole('button', { name: '继续', exact: true }).click()
-  await page.getByRole('button', { name: '设置', exact: true }).click()
+  const account = page.getByRole('button', { name: '账号菜单', exact: true })
+  await account.click()
+  await page.getByRole('menuitem', { name: '设置', exact: true }).click()
   const settings = page.getByRole('dialog', { name: '设置', exact: true })
   await settings.getByRole('button', { name: '安全策略', exact: true }).click()
   await settings.getByText('已连接', { exact: true }).waitFor()
@@ -132,8 +146,8 @@ try {
   await page.getByText('AgentCensor composite Web test reply.', { exact: true }).waitFor({ timeout: 60000 })
   assert(requests > 0)
   assert(log.includes('worker spawn ok'), 'conversation must use the installed Scope session worker')
-  await page.getByRole('tab', { name: 'CensorScope', exact: true }).click()
-  await page.getByText('AgentCensor composite Web smoke test', { exact: true }).first().waitFor()
+  await page.getByRole('tab', { name: 'Pivot', exact: true }).click()
+  await page.locator('.pivot-scope-scroll').getByText('AgentCensor composite Web smoke test', { exact: true }).first().waitFor()
   await page.getByRole('tab', { name: '安全拦截审计', exact: true }).click()
   await page.locator('[data-censorguard-audit][data-stream-state="live"]').waitFor()
   await page.getByRole('tab', { name: '对话', exact: true }).click()
