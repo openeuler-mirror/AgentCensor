@@ -42,8 +42,11 @@ async fn actual_domain_drops_privileges_enforces_mount_and_network_and_cleans_af
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    let probe = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target/debug/examples/runtime_probe")
+    let probe = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("../examples/runtime_probe")
         .canonicalize()
         .unwrap();
     let mut spec = RuntimeSpec {

@@ -56,7 +56,7 @@ deps() {
       execute admin apt-get install -y "${packages[@]}"
       ;;
     openEuler|openeuler|rhel|centos|rocky|almalinux|fedora)
-      packages=(gcc make pkgconf-pkg-config ca-certificates curl jq openssl util-linux)
+      packages=(gcc gcc-c++ make pkgconf-pkg-config ca-certificates curl jq openssl util-linux)
       $tls && packages+=(openssl-devel)
       $runtime && packages+=(iproute nftables util-linux libseccomp)
       if $demo || $dsh; then packages+=(nodejs npm); fi

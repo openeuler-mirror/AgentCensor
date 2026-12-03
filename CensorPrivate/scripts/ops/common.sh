@@ -77,10 +77,12 @@ find_bins() {
     bin_dir=$CP_DEFAULT_BIN_DIR
   elif ${prefix_explicit:-false} && [[ -x $prefix/bin/censorprivacy ]]; then
     bin_dir=$prefix/bin
+  elif [[ $CP_DEFAULT_BIN_DIR != "$CP_REPO_ROOT" && -x $CP_DEFAULT_BIN_DIR/censorprivacy ]]; then
+    bin_dir=$CP_DEFAULT_BIN_DIR
   elif [[ -f $CP_REPO_ROOT/Cargo.toml && -x $CP_REPO_ROOT/target/release/censorprivacy ]]; then
     bin_dir=$CP_REPO_ROOT/target/release
-  elif [[ ! -f $CP_REPO_ROOT/Cargo.toml && -x $CP_DEFAULT_BIN_DIR/censorprivacy ]]; then
-    bin_dir=$CP_DEFAULT_BIN_DIR
+  elif [[ -f $CP_REPO_ROOT/Cargo.toml && -x $CP_REPO_ROOT/../target/release/censorprivacy ]]; then
+    bin_dir=$(cd -- "$CP_REPO_ROOT/../target/release" && pwd -P)
   elif [[ -f $config_dir/install.json ]]; then
     private_file "$config_dir/install.json"
     bin_dir=$(jq -er .bin_dir "$config_dir/install.json")
