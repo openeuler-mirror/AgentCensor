@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{self, BufReader};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1240,6 +1240,8 @@ fn publish_staged_socket(staged: &Path, target: &Path) -> io::Result<()> {
 }
 
 fn listen(path: &Path, socket_group: Option<Gid>, mode: u32) -> Result<UnixListener, io::Error> {
+    // Publishing via rename must not accept a target clients cannot connect to.
+    SocketAddr::from_pathname(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket has no parent"))?;
@@ -1265,7 +1267,13 @@ fn listen(path: &Path, socket_group: Option<Gid>, mode: u32) -> Result<UnixListe
     // moment it appears, even under a permissive umask such as 0000.
     let staging = StagingDir::create(parent)?;
     let staged_socket = staging.socket_path();
-    let listener = UnixListener::bind(&staged_socket)?;
+    let listener = if SocketAddr::from_pathname(&staged_socket).is_ok() {
+        UnixListener::bind(&staged_socket)?
+    } else {
+        // Keep the private directory without exceeding sun_path or changing cwd.
+        let directory = fs::File::open(&staging.path)?;
+        UnixListener::bind(format!("/proc/self/fd/{}/socket", directory.as_raw_fd()))?
+    };
     let configured = socket_group
         .map_or(Ok(()), |gid| {
             chown(&staged_socket, None, Some(gid)).map_err(io::Error::from)
@@ -1429,6 +1437,38 @@ mod tests {
         );
         assert_eq!(std::fs::read(&target)?, b"concurrent file");
         drop(listener);
+        Ok(())
+    }
+
+    #[test]
+    fn listen_preserves_maximum_length_socket_paths_and_group() -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let padding =
+            107 - directory.path().as_os_str().as_encoded_bytes().len() - "/ctl.sock".len() - 1;
+        let parent = directory.path().join("p".repeat(padding));
+        std::fs::create_dir(&parent)?;
+        let path = parent.join("ctl.sock");
+        assert_eq!(path.as_os_str().as_encoded_bytes().len(), 107);
+        let group = nix::unistd::getegid();
+        let listener = listen(&path, Some(group), 0o660)?;
+        let _peer = UnixStream::connect(&path)?;
+        listener.accept()?;
+        let metadata = std::fs::metadata(&path)?;
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+        assert_eq!(metadata.gid(), group.as_raw());
+        assert_eq!(std::fs::read_dir(&parent)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn listen_rejects_unconnectable_target_without_leftovers() -> std::io::Result<()> {
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let basename_len = 108 - directory.path().as_os_str().as_encoded_bytes().len() - 1;
+        let path = directory.path().join("s".repeat(basename_len));
+        assert_eq!(path.as_os_str().as_encoded_bytes().len(), 108);
+        assert!(listen(&path, None, 0o600).is_err());
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
         Ok(())
     }
 }

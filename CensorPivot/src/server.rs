@@ -8,8 +8,9 @@ use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -160,12 +161,20 @@ pub(crate) fn publish_staged_socket(staged: &Path, target: &Path) -> io::Result<
 /// `path`. Other local users cannot connect to the socket while it is still
 /// world-accessible, unlike the previous bind-then-chmod sequence.
 pub(crate) fn bind_published(path: &Path, mode: u32) -> Result<UnixListener> {
+    // Publishing via rename must not accept a target clients cannot connect to.
+    SocketAddr::from_pathname(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| PivotError::Invalid("socket_path must have a parent".into()))?;
     let staging = StagingDir::create(parent)?;
     let staged_socket = staging.socket_path();
-    let listener = UnixListener::bind(&staged_socket)?;
+    let listener = if SocketAddr::from_pathname(&staged_socket).is_ok() {
+        UnixListener::bind(&staged_socket)?
+    } else {
+        // Keep the private directory without exceeding sun_path or changing cwd.
+        let directory = fs::File::open(&staging.path)?;
+        UnixListener::bind(format!("/proc/self/fd/{}/socket", directory.as_raw_fd()))?
+    };
     if let Err(error) = fs::set_permissions(&staged_socket, fs::Permissions::from_mode(mode))
         .and_then(|()| publish_staged_socket(&staged_socket, path))
     {
@@ -279,6 +288,34 @@ mod tests {
         assert!(error.is_err());
         // The pre-existing file is left untouched.
         assert_eq!(std::fs::read(&target)?, b"concurrent file");
+        Ok(())
+    }
+
+    #[test]
+    fn bind_published_preserves_maximum_length_socket_paths() -> Result<()> {
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let padding =
+            107 - directory.path().as_os_str().as_encoded_bytes().len() - "/ctl.sock".len() - 1;
+        let parent = directory.path().join("p".repeat(padding));
+        fs::create_dir(&parent)?;
+        let path = parent.join("ctl.sock");
+        assert_eq!(path.as_os_str().as_encoded_bytes().len(), 107);
+        let listener = bind_published(&path, 0o600)?;
+        let _peer = UnixStream::connect(&path)?;
+        listener.accept()?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&parent)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn bind_published_rejects_unconnectable_target_without_leftovers() -> std::io::Result<()> {
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let basename_len = 108 - directory.path().as_os_str().as_encoded_bytes().len() - 1;
+        let path = directory.path().join("s".repeat(basename_len));
+        assert_eq!(path.as_os_str().as_encoded_bytes().len(), 108);
+        assert!(bind_published(&path, 0o600).is_err());
+        assert_eq!(fs::read_dir(directory.path())?.count(), 0);
         Ok(())
     }
 }
