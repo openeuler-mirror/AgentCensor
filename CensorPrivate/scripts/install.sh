@@ -4,17 +4,22 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 prefix=/usr/local
 destdir=${DESTDIR:-}
 with_native=false
+bin_dir=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --prefix) prefix=${2:?prefix required}; shift 2 ;;
+    --bin-dir) bin_dir=${2:?bin directory required}; shift 2 ;;
     --with-native) with_native=true; shift ;;
-    *) printf 'Usage: bash scripts/install.sh [--prefix /usr/local] [--with-native]\n' >&2; exit 2 ;;
+    *) printf 'Usage: bash scripts/install.sh [--prefix /usr/local] [--with-native] [--bin-dir /path/to/release]\n' >&2; exit 2 ;;
   esac
 done
 [[ "$prefix" == /* ]] || { printf 'prefix must be absolute\n' >&2; exit 2; }
-cargo build --locked --release --bins
+if [[ -z $bin_dir ]]; then
+  cargo build --locked --release --bin censorprivacy -p censorprivacy
+  bin_dir=${CARGO_TARGET_DIR:-target}/release
+fi
 install -d -m 0755 "$destdir$prefix/bin"
-install -m 0755 "${CARGO_TARGET_DIR:-target}/release/censorprivacy" "$destdir$prefix/bin/censorprivacy"
+install -m 0755 "$bin_dir/censorprivacy" "$destdir$prefix/bin/censorprivacy"
 if $with_native; then
   make -C native
   install -d -m 0755 "$destdir$prefix/lib/censorprivacy"
@@ -23,7 +28,7 @@ fi
 install -d -m 0755 "$destdir$prefix/share/censorprivacy"
 if [[ ! -e $destdir$prefix/share/censorprivacy/config.yaml && ! -L $destdir$prefix/share/censorprivacy/config.yaml ]]; then
   # Installed deployments must not inherit paths into the source user's home.
-  "${CARGO_TARGET_DIR:-target}/release/censorprivacy" config-check --config config.yaml --print-resolved |
+  "$bin_dir/censorprivacy" config-check --config config.yaml --print-resolved |
     jq '.server.token_file = null | .server.upstream_key_file = null |
         .server.upstream_ca_file = null | .server.tls_cert = null | .server.tls_key = null |
         .server.run_state_file = null | .ner.model_dir = null | .ner.ort_library = null |

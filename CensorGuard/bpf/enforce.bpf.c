@@ -9,7 +9,11 @@
  *
  * 必需程序由 kernel crate 的 manifest 统一声明; 任一加载或挂载失败均不进入 READY。
  */
+/* BTF dumps can contain standalone declarations of anonymous members. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-declarations"
 #include "vmlinux.h"
+#pragma clang diagnostic pop
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>

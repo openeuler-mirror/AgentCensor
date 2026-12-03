@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+用法  ./agentcensor [deps|build|install|doctor|package] [--scope] [--guard] [--private] [--fs]
+      ./agentcensor dsh --help
+  build     检查并补齐构建依赖，使用仓库根目录的 Cargo.lock 构建 release（默认）
+  deps      检查并安装所选组件的系统依赖和 Rust 工具链
+  install   完成构建并安装所选组件，同时准备 Privacy 的本地 CPU 模型
+  package   构建并生成 dist/AgentCensor-0.1.0.tgz 本机二进制安装包
+  doctor    只读检查工具链和系统依赖，报告宿主运行条件
+  dsh       用本地插件包接入 DeepSeek Harness；运行 ./agentcensor dsh --help
+组件名可省略 --，可组合，省略组件则选择全部。例：./agentcensor install --guard --fs
+可设 DESTDIR=/绝对路径 暂存安装。预备好的 Privacy 资源可通过
+CP_DETECTOR_MODEL_DIR 与 CP_DETECTOR_ORT_LIBRARY 指定。
+EOF
+}
+fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+if [[ -f $root/release.env ]]; then
+  exec bash "$root/scripts/install-binary.sh" "$@"
+fi
+if [[ ${1:-} == package ]]; then
+  shift
+  exec bash "$root/scripts/package-native.sh" "$@"
+fi
+if [[ ${1:-} == dsh ]]; then
+  shift
+  exec bash "$root/scripts/dsh.sh" "$@"
+fi
+guard_btf=$(realpath -m -- "${VMLINUX_BTF:-/sys/kernel/btf/vmlinux}")
+action=build
+case ${1:-} in deps|build|install|doctor) action=$1; shift ;; esac
+components=()
+selected() { [[ " ${components[*]} " == *" $1 "* ]]; }
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) usage; exit 0 ;;
+    scope|guard|privacy|private|fs|--scope|--guard|--privacy|--private|--fs)
+      name=${arg#--}; [[ $name != private ]] || name=privacy
+      selected "$name" || components+=("$name") ;;
+    *) usage >&2; fail "未知参数 $arg" ;;
+  esac
+done
+(( ${#components[@]} )) || components=(fs guard privacy scope)
+[[ $(uname -s) == Linux ]] || fail '需要 Linux 主机'
+dest=${DESTDIR:-}
+[[ -z $dest || $dest == /* ]] || fail 'DESTDIR 需要绝对路径'
+[[ -z $dest ]] || dest=$(realpath -m -- "$dest")
+[[ $dest != / ]] || dest=
+CARGO_TARGET_DIR=$(realpath -m -- "${CARGO_TARGET_DIR:-$root/target}")
+export CARGO_TARGET_DIR
+admin() { if (( EUID == 0 )); then "$@"; else sudo "$@"; fi; }
+toolchain=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' "$root/rust-toolchain.toml")
+[[ -n $toolchain ]] || fail '无法读取 rust-toolchain.toml 的 channel'
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH:/usr/sbin:/sbin"
+export RUSTUP_TOOLCHAIN=$toolchain
+cd "$root"
+printf 'AgentCensor %s · Rust %s · %s\n' "$action" "$toolchain" "${components[*]}"
+
+# The lists contain capabilities, so a machine already provisioned needs no package manager.
+commands=(cc make curl flock)
+if [[ $action != build ]]; then
+  commands+=(tar)
+  if selected fs; then commands+=(fusermount3 bwrap); fi
+  if selected scope; then commands+=(jq); fi
+  if [[ -z $dest ]]; then
+    if selected guard; then commands+=(systemd-sysusers systemd-tmpfiles); fi
+    if selected fs; then commands+=(groupadd getent); fi
+  fi
+fi
+if selected privacy; then commands+=(c++); fi
+if selected scope || selected guard; then commands+=(clang pkg-config); fi
+if selected guard; then commands+=(bpftool llvm-strip); fi
+privacy_export=false
+if selected privacy && [[ $action != build ]]; then
+  commands+=(jq openssl)
+  if [[ -z ${CP_DETECTOR_MODEL_DIR:-} || -z ${CP_DETECTOR_ORT_LIBRARY:-} ]]; then
+    privacy_export=true
+  fi
+fi
+bpf_clang() {
+  local compiler
+  while IFS= read -r compiler; do
+    if [[ $("$compiler" -print-targets 2>/dev/null) == *bpf* ]]; then
+      printf '%s\n' "$compiler"; return 0
+    fi
+  done < <(type -a -p clang)
+  return 1
+}
+missing_tools() {
+  local command
+  for command in "${commands[@]}"; do
+    command -v "$command" >/dev/null || echo "$command"
+  done
+  if selected guard || selected scope; then
+    pkg-config --exists libbpf libelf zlib 2>/dev/null || echo 'libbpf/libelf/zlib 开发包'
+    bpf_clang >/dev/null || echo 'clang BPF target'
+  fi
+  if selected guard; then
+    bpftool version >/dev/null 2>&1 || echo 'bpftool（含当前内核对应的工具）'
+  fi
+  if "$privacy_export"; then
+    python3 -c 'import ensurepip, sys, venv; sys.exit(sys.version_info < (3, 11))' 2>/dev/null || echo 'Python >=3.11、venv、ensurepip'
+  fi
+}
+install_packages() {
+  local packages
+  if command -v dnf >/dev/null; then
+    packages=(gcc gcc-c++ make curl ca-certificates util-linux tar)
+    if [[ $action != build && -z $dest ]]; then
+      if selected guard; then packages+=(systemd); fi
+      if selected fs; then packages+=(shadow); fi
+    fi
+    if selected guard || selected scope; then packages+=(clang pkgconf-pkg-config libbpf-devel elfutils-libelf-devel zlib-devel); fi
+    if selected guard; then packages+=(llvm bpftool); fi
+    if [[ $action != build ]]; then
+      if selected fs; then packages+=(fuse3 bubblewrap); fi
+      if selected scope || selected privacy; then packages+=(jq); fi
+      if selected privacy; then packages+=(openssl); fi
+    fi
+    if "$privacy_export"; then packages+=(python3 python3-pip); fi
+    admin dnf install -y "${packages[@]}"
+  elif command -v apt-get >/dev/null; then
+    packages=(build-essential curl ca-certificates util-linux tar)
+    if [[ $action != build && -z $dest ]]; then
+      if selected guard; then packages+=(systemd); fi
+      if selected fs; then packages+=(passwd); fi
+    fi
+    if selected guard || selected scope; then packages+=(clang pkg-config libbpf-dev libelf-dev zlib1g-dev); fi
+    admin apt-get update
+    if selected guard; then
+      packages+=(llvm)
+      if apt-cache show bpftool 2>/dev/null | grep '^Version:' >/dev/null; then packages+=(bpftool)
+      else packages+=("linux-tools-$(uname -r)"); fi
+    fi
+    if [[ $action != build ]]; then
+      if selected fs; then packages+=(fuse3 bubblewrap); fi
+      if selected scope || selected privacy; then packages+=(jq); fi
+      if selected privacy; then packages+=(openssl); fi
+    fi
+    if "$privacy_export"; then packages+=(python3 python3-venv); fi
+    admin apt-get install -y "${packages[@]}"
+  else
+    fail "请用本机包管理器安装：$missing"
+  fi
+}
+if selected scope || selected guard; then
+  case $(uname -m) in x86_64|aarch64) ;; *) fail 'Scope/Guard 的 eBPF 构建需要 x86_64 或 aarch64' ;; esac
+fi
+if selected guard; then
+  [[ -r $guard_btf ]] || fail "Guard 编译需要内核 BTF：$guard_btf；可用 VMLINUX_BTF 指定目标内核的 BTF 文件"
+  if ! grep -qw bpf /sys/kernel/security/lsm 2>/dev/null; then echo '运行提示：启动 Guard 前需启用 BPF LSM'; fi
+fi
+if selected fs && [[ ! -c /dev/fuse ]]; then echo '运行提示：真实 FS 挂载需 /dev/fuse，可先运行分支 CLI'; fi
+if selected scope && [[ ! -r /sys/kernel/btf/vmlinux ]]; then echo '运行提示：Scope 的 eBPF 采集需内核 BTF'; fi
+missing=$(missing_tools)
+has_toolchain() { rustup run "$toolchain" rustc -V >/dev/null 2>&1 && rustup run "$toolchain" cargo -V >/dev/null 2>&1; }
+if [[ $action == doctor ]]; then
+  has_toolchain || missing="${missing:+$missing, }rustup / Rust $toolchain"
+  [[ -z $missing ]] || fail "缺少 $missing"
+  echo '环境检查通过'; exit 0
+fi
+if [[ -n $missing ]]; then
+  install_packages
+  missing=$(missing_tools)
+  [[ -z $missing ]] || fail "安装系统包后仍缺少 $missing"
+fi
+mkdir -p "$root/target"
+exec 9>"$root/target/agentcensor-build.lock"
+flock 9
+scratch=$(mktemp -d "$root/target/agentcensor-install.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+if ! command -v rustup >/dev/null; then
+  curl -fsSL https://sh.rustup.rs -o "$scratch/rustup-init.sh"
+  sh "$scratch/rustup-init.sh" -y --no-modify-path --profile minimal --default-toolchain "$toolchain"
+fi
+has_toolchain || rustup toolchain install "$toolchain" --profile minimal
+export PATH="$(dirname -- "$(rustup which --toolchain "$toolchain" cargo)"):$PATH"
+if [[ $action == deps ]]; then
+  printf '依赖准备完成  Rust %s · %s\n' "$toolchain" "${components[*]}"
+  exit 0
+fi
+
+if selected scope || selected guard; then
+  # Both BPF build systems invoke clang by name. A second clang on PATH may
+  # supply the BPF backend when the first comes from an SDK without it.
+  mkdir -p "$scratch/bin"
+  ln -s "$(bpf_clang)" "$scratch/bin/clang"
+  export PATH="$scratch/bin:$PATH"
+fi
+
+declare -A dirs=([fs]=CensorFs [guard]=CensorGuard [privacy]=CensorPrivate [scope]=CensorScope)
+for name in "${components[@]}"; do
+  case $name in
+    fs) packages=(-p censorfs -p censorfsd -p censorfsctl -p censorfs-mounter) ;;
+    guard) packages=(-p censorguard-daemon -p censorguardctl -p censorguard-grpc) ;;
+    privacy) packages=(-p censorprivacy) ;;
+    scope) packages=(-p daemon -p ctl) ;;
+  esac
+  cargo build --manifest-path "$root/${dirs[$name]}/Cargo.toml" --locked --release --bins "${packages[@]}"
+done
+bin="$CARGO_TARGET_DIR/release"
+if selected guard; then make -C "$root/CensorGuard" VMLINUX_BTF="$guard_btf" bpf; fi
+if selected fs; then bash "$root/CensorFs/scripts/install-censorfs-links.sh" "$bin"; fi
+printf '构建完成  %s  %s\n' "$bin" "${components[*]}"
+[[ $action == install ]] || exit 0
+
+# Stage the complete installation before modifying the destination.
+stage="$scratch/image"
+mkdir -p "$stage"
+for name in "${components[@]}"; do
+  cd "$root/${dirs[$name]}"
+  case $name in
+    fs)
+      install -Dm755 "$bin/censorfs" "$stage/usr/local/bin/censorfs"
+      bash scripts/install-censorfs-links.sh "$stage/usr/local/bin"
+      for exe in censorfsd censorfsctl censorfs-mounter; do
+        install -Dm755 "$bin/$exe" "$stage/usr/libexec/censorfs/$exe"
+      done
+      install -Dm755 scripts/dsh-mounter.sh "$stage/usr/libexec/censorfs/dsh-mounter"
+      install -Dm644 deploy/systemd/censorfsd.service "$stage/usr/lib/systemd/system/censorfsd.service"
+      ;;
+    scope)
+      install -d "$stage/usr/local/bin"
+      install -m755 "$bin"/{censorscoped,censorscopectl} "$stage/usr/local/bin/"
+      ;;
+    guard) make install-files DESTDIR="$stage" RELEASE_DIR="$bin" ;;
+    privacy)
+      DESTDIR="$stage" bash scripts/install.sh --prefix /usr/local --bin-dir "$bin"
+      bash "$root/scripts/prepare-privacy-model.sh" "$stage/usr/local" "$scratch"
+      ;;
+  esac
+done
+
+source "$root/scripts/install-native.sh"
