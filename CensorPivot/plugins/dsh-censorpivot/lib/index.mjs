@@ -8,7 +8,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 export const name = 'censorpivot'
-export const inject = []
+export const inject = ['webServer', 'connection']
 
 const inFlight = new Map()
 const EXPORT_TIMEOUT_MS = 60_000
@@ -63,6 +63,15 @@ function registerScopeRoute(ctx) {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       res.end(JSON.stringify(body))
     }
+    const rejection = ctx.connection.requestRejection(req)
+    if (rejection !== undefined) {
+      res.writeHead(rejection).end()
+      return
+    }
+    if (req.method !== 'GET') {
+      res.writeHead(405, { allow: 'GET' }).end()
+      return
+    }
     try {
       const url = new URL(req.url ?? '/', 'http://censorpivot.local')
       const sessionId = url.searchParams.get('session')
@@ -75,21 +84,7 @@ function registerScopeRoute(ctx) {
       json(504, { ok: false, error: error?.message ?? String(error) })
     }
   }
-  let attempts = 100
-  const attach = () => {
-    const server = ctx.get?.('webServer')
-    if (!server) {
-      if (--attempts > 0) setTimeout(attach, 100)
-      return
-    }
-    try {
-      server.register({ kind: 'exact', path: '/censorpivot/call', handler })
-      ctx.logger?.info?.('CensorPivot Scope route registered at /censorpivot/call')
-    } catch (error) {
-      ctx.logger?.warn?.(`CensorPivot Scope route registration failed: ${error?.message ?? String(error)}`)
-    }
-  }
-  attach()
+  ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/censorpivot/call', handler }))
 }
 
 export function apply(ctx) {
