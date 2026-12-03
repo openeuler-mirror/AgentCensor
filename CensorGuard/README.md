@@ -58,36 +58,97 @@ TCP 入站由 `inet_conn_request` 在握手阶段检查：拒绝请求会丢弃�
 文件 `allow` 不构成白名单；网络规则按带端口优先、同层级 deny 优先的顺序判定。
 启动和 hook 的微秒级延迟尚未由现有启动 smoke test 证明。
 
-## 构建
+<a id="构建"></a>
+
+## 从源码启动守护进程
+
+从 AgentCensor 仓库根目录执行 `./agentcensor install --guard` 即可安装本组件。仅编译可用 `./agentcensor build --guard`。统一构建的程序位于仓库根目录的 `target/release/`。下文从组件目录手工构建时，程序位于组件自己的 `target/release/`。[统一安装说明](../README.md#源码安装)
+
+通过 AgentCensor 安装后，先按[服务与就绪检查](#guard-服务与就绪检查)选择对应的服务。以下依赖安装和 `make setup` 用于独立构建部署。
+
+在使用 systemd 的 Linux 主机上以开发用户操作。首次安装需要 sudo、可访问的系统包源和 Cargo 仓库。准备 [rustup](https://www.rust-lang.org/tools/install) 和原生工具链。在 openEuler 上可执行：
 
 ```bash
-./scripts/check-env.sh
-make deps
-make all
+sudo dnf install gcc gcc-c++ make binutils clang llvm bpftool pkgconf-pkg-config libbpf-devel elfutils-libelf-devel zlib-devel
+cd CensorGuard    # 从 AgentCensor 仓库根目录进入
+rustup toolchain install 1.96.0 --profile minimal --component clippy --component rustfmt
+test -r /sys/kernel/btf/vmlinux && cat /sys/kernel/security/lsm
+bash scripts/check-env.sh
 ```
 
-`make all` 构建 Rust release、BPF 与 0.5.0 DSH 插件安装包。仅构建核心组件可加
-`WITH_DSH=0`。一键系统安装使用 `make setup`，详见 [构建指南](docs/构建指南.md)。
-
-常用控制命令：
+内核须提供 BTF，活动 LSM 列表须含 `bpf`。若缺失，先按发行版说明启用 BTF/BPF LSM 并重启，再运行环境检查。仓库固定 Rust 1.96.0，检查阶段会调用 rustfmt 和 Clippy。
 
 ```bash
-censorguardctl --config config/base.yaml status
-censorguardctl --config config/base.yaml rule append 'file deny /etc/shadow'
-censorguardctl --config config/base.yaml rule remove 'file deny /etc/shadow'
-censorguardctl --config config/base.yaml rule apply
-censorguardctl --config config/base.yaml policy apply --policy lab-policy --file group.yaml
-censorguardctl --config config/base.yaml bind --domain lab-agent --policy lab-policy
-censorguardctl --config config/base.yaml attach --pid PID --domain lab-agent
-censorguardctl --config config/base.yaml audit
+make deps WITH_DSH=0
+make setup WITH_DSH=0
+sudo censorguardctl status
+sudo censorguardctl doctor
 ```
 
-0.5.0 最小启动验证：
+`make deps` 联网填充 Cargo 缓存。`make setup` 以当前用户构建 Rust 和 BPF，再通过 sudo 安装到系统、启用并启动 `censorguardd.service`。看到 `Ready`、`BPF hooks Healthy` 和 `All checks passed` 即已就绪。这里只运行核心服务，无需 Node 或 DSH。仅生成构建产物可用 `make all WITH_DSH=0` 代替 `make setup WITH_DSH=0`。
+
+### Guard 服务与就绪检查
+
+先查看 `systemctl is-active agentcensord.service` 的结果。若为 `active`，使用 CensorPivot 管理的 Guard：
 
 ```bash
-cargo build --workspace --release --offline
+sudo /usr/bin/censorguardctl --config /etc/censorguard/agentcensor.yaml doctor
+```
+
+独立部署时，启动 `censorguardd` 并等待控制面就绪。`systemctl start` 在 Guard 完成 BPF 和 socket 初始化前就可以返回：
+
+```bash
+sudo systemctl start censorguardd.service
+for _ in {1..30}; do
+  sudo /usr/bin/censorguardctl doctor >/dev/null 2>&1 && break
+  sleep 1
+done
+sudo /usr/bin/censorguardctl doctor
+```
+
+看到 `All checks passed` 后，检查 `censorguardctl status` 是否包含 `censorguard-dsh-default`。首次独立部署缺少该组时，使用随原生组件安装的策略示例发布：
+
+```bash
+sudo /usr/bin/censorguardctl policy apply --policy censorguard-dsh-default \
+  --file /usr/share/doc/censorguard/policy.dsh-default.yaml
+```
+
+统一实例的策略组由 CensorPivot 安装流程发布。若已有统一实例，`doctor` 报多个 socket 不存在，或日志出现 `another daemon owns .../daemon.lock`，按[共享运行目录恢复步骤](docs/构建指南.md#guard-控制套接字缺失)处理。
+
+### 验证一次策略拒绝
+
+以下规则仅绑定示例 domain。在同一终端运行，两次调用分别验证允许和拒绝：
+
+```bash
+policy_file=$(mktemp)
+printf '%s\n' 'rules:' '  - exec deny+audit /usr/bin/echo blocked' > "$policy_file"
+sudo censorguardctl policy apply --policy first-run --file "$policy_file"
+sudo censorguardctl bind --domain first-run --policy first-run
+sudo censorguardctl spawn --domain first-run -- /usr/bin/echo allowed
+sudo censorguardctl spawn --domain first-run -- /usr/bin/echo blocked
+```
+
+第一条 `spawn` 输出 `allowed`，第二条的执行应被拒绝。需要观察审计时，可先在另一终端运行 `sudo censorguardctl audit --domain first-run --result deny`。完整操作和清理见[手动测试指南](docs/手动测试指南.md)。
+
+常用控制命令（`group.yaml` 和 `PID` 换为实际策略文件和目标进程号）：
+
+```bash
+sudo censorguardctl status
+sudo censorguardctl rule append 'file deny /etc/shadow'
+sudo censorguardctl rule remove 'file deny /etc/shadow'
+sudo censorguardctl rule apply
+sudo censorguardctl policy apply --policy lab-policy --file group.yaml
+sudo censorguardctl bind --domain lab-agent --policy lab-policy
+sudo censorguardctl attach --pid PID --domain lab-agent
+sudo censorguardctl audit
+```
+
+独立开发机上的启动测试（需要已获取 Cargo 依赖和空闲的测试环境）：
+
+```bash
+cargo build -p 'censorguard*' --release --offline
 make bpf
-sudo ./scripts/test/startup-test.sh
+sudo bash scripts/test/startup-test.sh
 ```
 
 ## 验证
@@ -110,9 +171,11 @@ IPv4/IPv6 静态网络与 A/AAAA DNS、reload/bind/SIGHUP/回滚、inner-map 共
 
 ## 安装与 systemd
 
+当 Guard 以独立服务运行时，可以用以下命令停启：
+
 ```bash
-make all
-make setup
+sudo systemctl stop censorguardd.service
+sudo systemctl start censorguardd.service
 ```
 
 `make package` 可生成确定性 tar.gz 和 SHA-256。策略文件由 ctl 按需发布；socket 为
@@ -143,22 +206,17 @@ launcher argv 前插）升级为**整树包裹**：DSH 主进程启动时由最�
   单调 `sequence`（从 1 起）、`daemon_boot_id` 与 `dropped_before`。
 
 插件位于 `plugins/dsh-censorguard/`（单包 `@censorguard/dsh`：runtime /
-bootstrap / host / ui / client 五个内部模块 + cordis.patch.yml 补丁层），
-安装方式：
-
-```bash
-dsh plugin --profile web add plugins/dsh-censorguard   # 装入 DSH profile
-```
+bootstrap / host / ui / client 五个内部模块 + cordis.patch.yml 补丁层）。
+请按[Guard 插件快速安装指南](docs/DSH插件指南.md#快速安装)准备 DSH 0.2.2-rc.1、发布策略组并将插件安装到实际使用者的 web profile。
 
 DSH 默认策略组 `config/policy.dsh-default.yaml`（黑名单式，防 DSH 起不来）由
 root 下发，普通 DSH 用户经 attach 自助绑定。详见
 [DSH 插件指南](docs/DSH插件指南.md)。
 
-本机已执行并通过 Rust 格式、Clippy 严格门禁：
+在组件目录检查 Rust 格式、Clippy 和脚本语法：
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --offline -- -D warnings
+make check
 ```
 
 ## 目录

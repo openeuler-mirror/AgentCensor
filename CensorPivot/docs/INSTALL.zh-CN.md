@@ -5,8 +5,16 @@
 
 ## 快速安装
 
-准备 Linux 宿主机或虚拟机、root 可用的 Rust/rustup，以及 Node.js 22+、pnpm 和
-已安装依赖的 DeepSeek Harness `0.1.5-rc.2`。缺少 Rust 时展开下方说明。
+准备 Linux 宿主机或虚拟机、root 可用的 Rust/rustup，以及 Node.js ≥24.9、pnpm 11.28.5 和 DeepSeek Harness `0.2.2-rc.1`。使用下文的 `--dsh-root` 时，以运行 DSH 的用户准备源码宿主。
+
+```bash
+npm install --global --prefix "$HOME/.npm-global" pnpm@11.28.5
+export PATH="$HOME/.npm-global/bin:$PATH"
+git clone --depth 1 --branch dsh-v0.2.2-rc.1 https://github.com/deepseek-ai/deepseek-harness.git "$HOME/deepseek-harness"
+(cd "$HOME/deepseek-harness" && pnpm install --frozen-lockfile && pnpm run build && pnpm dsh --version)
+```
+
+也可使用[产品快速开始的 npm 宿主](../../README.md#dsh-setup)，省略一体化安装命令中的 `--dsh-root`，再以实际用户执行 `bash CensorPivot/scripts/install-dsh-censorpivot.sh` 和 `dsh --profile web`。缺少 Rust 时展开下方说明。
 更新前先退出 DSH；已有独立组件 daemon 时，按下方说明停止它们。
 
 ### 1. 安装组件和插件
@@ -14,7 +22,7 @@
 ```bash
 cd /root/AgentCensor
 sudo -H bash CensorPivot/scripts/setup-agentcensor.sh install --install-deps \
-  --dsh-root /root/deepseek-harness
+  --dsh-root "$HOME/deepseek-harness"
 ```
 
 脚本依次构建安装 FS、Guard、Scope、Pivot，再安装 DSH 的 web/headless profiles。
@@ -54,11 +62,11 @@ sudo -H bash CensorPivot/scripts/setup-agentcensor.sh start
 
 ### 4. 打开 DSH Web
 
-使用安装插件的同一用户执行；root 发起安装时使用 root：
+使用安装插件的同一用户执行。通过 sudo 安装时使用调用 sudo 的用户。
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-cd /root/deepseek-harness
+cd "$HOME/deepseek-harness"
 pnpm dsh web
 ```
 
@@ -69,7 +77,7 @@ pnpm dsh web
 
 ```bash
 sudo -H bash CensorPivot/scripts/setup-agentcensor.sh run \
-  --dsh-root /root/deepseek-harness
+  --dsh-root "$HOME/deepseek-harness"
 ```
 
 ## 日常操作

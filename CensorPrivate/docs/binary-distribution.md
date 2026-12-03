@@ -157,4 +157,4 @@ CP_TEST_BUNDLE=/path/to/extracted \
 
 基础包的 `.sha256` 由源码根目录生成，清单中的文件名带 `dist/`；在源码根目录执行 `sha256sum -c dist/对应文件.sha256`。完整包的外部清单只记录归档文件名，在归档所在目录校验即可。
 
-完整包不包含 Python 迁移资料、Rust 源码或开发虚拟环境。`censorprivacy run` 需要额外 root/namespace 等系统能力；DSH 与 xiaoO 的安装也属于单独步骤。平台和已执行的验证范围见 [验收记录](validation.md)。
+完整包不包含 Python 迁移资料、Rust 源码或开发虚拟环境。`censorprivacy run` 需要额外 root/namespace 等系统能力；DSH 与 xiaoO 的安装也属于单独步骤。平台要求见[获取与校验](#1-获取并校验)，交付前执行[打包验收](#43-执行与验收)。

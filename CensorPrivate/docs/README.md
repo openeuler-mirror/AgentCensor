@@ -13,7 +13,7 @@
 | 查某个脚本的参数和用途 | [脚本速查](scripts.md) | 找到入口、前置条件与产物 |
 | 启动失败或请求被拒绝 | [故障排查](troubleshooting.md) | 按现象定位配置、资源或协议问题 |
 
-**源码路线：** [下载与构建](build-and-deploy.md#1-下载源码) → [准备模型](build-and-deploy.md#4-准备检测资源) → [打开检测台](usage.md#1-打开隐私检测台) → [启动网关](usage.md#2-启动实际模型网关) → [接入 Agent](usage.md#3-接入-agent)。
+从 AgentCensor 仓库根目录执行 `bash agentcensor install --privacy`，安装后直接[打开检测台](build-and-deploy.md#统一安装后的模型位置)，再[启动网关](usage.md#2-启动实际模型网关)并[接入 Agent](usage.md#3-接入-agent)。手工构建时从[构建与部署](build-and-deploy.md#1-下载源码)开始。
 
 **交付包路线：** [获取与校验](binary-distribution.md#1-获取并校验) → [本机自检](binary-distribution.md#2-解压与自检) → [启动网关](usage.md#2-启动实际模型网关)。
 
@@ -29,14 +29,13 @@
 | [故障排查](troubleshooting.md) | 模型/运行库、内存、认证、上游、Agent、systemd、TLS |
 | [检测器说明](rust-detector.md) | 资源格式、路径优先级、检测行为、阈值、兼容接口与边界 |
 | [架构说明](architecture.md) | 请求链路、授权、组件职责、TLS 与运行域 |
-| [验收记录](validation.md) | 按日期保存的实际验证结果和历史记录 |
 
 ## 统一约定
 
 | 项目 | 默认值或约定 |
 | --- | --- |
 | 源码工作目录 | `AgentCensor/CensorPrivate/`，包含 `Cargo.toml` 和 `censorprivacy` |
-| 运维入口 | 源码或完整包目录用 `./censorprivacy`；源码安装后可用 `~/.local/bin/censorprivacy` |
+| 运维入口 | 统一安装用 `/usr/local/bin/censorprivacy`，源码或完整包目录用 `./censorprivacy`，默认用户安装用 `~/.local/bin/censorprivacy` |
 | 私有配置目录 | `~/.config/censorprivacy/managed/`；多实例统一传入 `--config-dir` |
 | 用户安装前缀 | `~/.local`；系统服务通常安装到 `/usr/local` |
 | 网关端口 | `censorprivacy` 默认 `8775`；直接运行 `censorprivacy serve` 默认 `8765` |

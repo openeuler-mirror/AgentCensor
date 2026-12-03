@@ -68,7 +68,7 @@ CensorPivot 提供一个 DSH 安装入口，把 CensorFS、CensorGuard、CensorS
 `@agentcensor/censorpivot-headless` 配套层。各组件包仍作为普通运行时依赖安装，因此不会
 重复应用原来的 bundle patch，浏览器端的 `dsh.client` 声明则继续生效。
 
-已安装 Node.js 22+、pnpm 和 dsh 后，先将运行 DSH 的当前用户加入 `censorpivot` 组：
+按[产品指南](../README.md#dsh-setup)安装 Node.js ≥24.9、pnpm 11.28.5 和 DSH `0.2.2-rc.1` 后，先将运行 DSH 的当前用户加入 `censorpivot` 组：
 
 ```bash
 sudo usermod -aG censorpivot "$(id -un)"
@@ -81,10 +81,12 @@ sudo usermod -aG censorpivot "$(id -un)"
 重新登录后，在仓库根目录执行一个命令即可构建、打包并安装组合插件：
 
 ```bash
-CensorPivot/scripts/install-dsh-censorpivot.sh
+bash CensorPivot/scripts/install-dsh-censorpivot.sh
+export PATH="$HOME/.local/bin:$PATH"
+dsh --profile web
 ```
 
-脚本会自动安装锁定的 CensorGuard 插件构建依赖、生成八个本地 tarball，然后配置 `web` 和
+脚本会自动安装锁定的 CensorGuard 插件构建依赖、生成七个本地 tarball，然后配置 `web` 和
 `headless` 两个 profile。
 可用 `DSH_HOME` 指定独立的 DSH 数据目录，用 `DSH_BIN=/path/to/dsh` 指定可执行文件，
 或用 `DSH_ROOT=/root/deepseek-harness` 指定源码目录。变量赋值的 `=` 两边不能有空格。
@@ -156,7 +158,7 @@ sudo -u censorpivot /usr/local/bin/censorpivot serve --config /etc/censorpivot/c
 
 ```bash
 target/release/censorpivot submit --file examples/batch.json
-target/release/censorpivot status <TRANSACTION_ID>
+target/release/censorpivot status "TRANSACTION_ID"  # 替换为 submit 返回的事务 ID
 target/release/censorpivot recover
 target/release/censorpivot doctor
 ```

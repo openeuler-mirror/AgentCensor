@@ -8,12 +8,14 @@
 
 | 现象 | 原因与处理 |
 | --- | --- |
+| 统一安装完成，`censorprivacy web` 仍提示找不到模型 | 用 `type -a censorprivacy` 核对 PATH。改用 `/usr/local/bin/censorprivacy web --config /usr/local/share/censorprivacy/config.yaml`。如果能正常启动，继续用这条命令即可。[统一安装后的模型位置](build-and-deploy.md#统一安装后的模型位置) |
+| `.venv-model/bin/python: No such file or directory` | `.venv-model` 由手工导出流程创建。统一安装成功后直接使用已安装的 ONNX。只有手工导出时才需要从 `python3 -m venv .venv-model` 开始。[手工导出准备](build-and-deploy.md#41-下载原始模型) |
 | Cargo 编译成功，启动却返回 `detection_failed` | 编译不准备检测资源。检查 `CP_DETECTOR_MODEL_DIR` 和 `CP_DETECTOR_ORT_LIBRARY`；模型目录需有 manifest、ONNX、tokenizer 与 config，运行库必须是实际 `.so` 文件 |
 | 提示未找到 ONNX Runtime | 配置 `CP_DETECTOR_ORT_LIBRARY=/绝对路径/libonnxruntime.so`；版本文件名也支持。源码模式不会自动搜索 Python 环境或下载运行库 |
 | 环境变量已设仍加载旧路径 | YAML 优先于环境变量。检查 `ner.model_dir`、`ner.ort_library`；需要环境回退时将它们设为 `null`。`export` 仅对当前终端有效，长期部署建议在 YAML 中保存路径 |
 | 模型文件齐全仍被拒绝 | 启动会验证哈希、模型 ID、FP32、标签、输入输出并进行真实预热。重新核对可信资源包与 `manifest.json`，不要手工改哈希绕过检查 |
 | 从 Hugging Face 下载后不能启动 | 原始权重需要先 [导出 ONNX](build-and-deploy.md#4-准备检测资源)，不能直接把下载目录设为生产模型目录 |
-| Cargo 提示工具链太旧或锁文件需更新 | 确认 Rust ≥1.85 和正确 checkout 的 `Cargo.lock`，用 `--locked`；先解决依赖源连接问题，不要为下载失败随意更新依赖 |
+| Cargo 提示工具链太旧或锁文件需更新 | 确认 Rust 1.96.0 和正确 checkout 的 `Cargo.lock`，用 `--locked`；先解决依赖源连接问题，不要为下载失败随意更新依赖 |
 | 编译或模型进程被 `Killed` | 检查可用内存与磁盘。使用 `CARGO_BUILD_JOBS=1`、`RUST_TEST_THREADS=1`；编译、导出、推理与浏览器串行，确认旧进程退出再重试 |
 | `doctor --demo` 提示 Node 不合格 | 需要 Node 22.19+（22.x）或 ≥24；DSH 0.2.2-rc.1 另需 Node ≥24.9。发行版包安装成功不代表版本满足。普通网关和检测台不依赖 Node |
 
@@ -78,4 +80,4 @@ export CP_DETECTOR_ORT_LIBRARY=/path/to/libonnxruntime.so
 | TLS direct 拒绝请求 | 核对动态 OpenSSL、真实 IPv4 peer、证书校验与 HTTP/1.1/Content-Length/非流式限制，见 [支持范围](../native/README.md#支持范围) |
 | `censorprivacy run` 无法准备或访问网关 | 检查 root、namespace/mount/nft、内核与 libseccomp；网关需可从受管 veth 访问，宿主 loopback 单独监听不足以服务该运行域 |
 
-需要核对脚本参数时先看 [脚本速查](scripts.md)，实际已执行过的测试范围以 [验收记录](validation.md) 为准。
+核对脚本参数和可用的测试命令见[脚本速查](scripts.md)。

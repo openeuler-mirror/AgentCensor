@@ -17,10 +17,13 @@ python3 -m venv .venv-model
 
 requirements.txt 固定本机实测的直接依赖，不是所有平台通用的 wheel 或完整传递依赖锁。其他版本/平台需重新通过下述导出和网关测试。不要为运行 Rust 服务而安装这些依赖。
 
-源模型来自 https://huggingface.co/shibing624/bert4ner-base-chinese 。在联网的准备机使用 hf download 或已有镜像取得完整目录，至少包含 config.json、tokenizer_config.json、special_tokens_map.json、vocab.txt、model.safetensors。示例（hf 由上一步依赖提供）：
+源模型来自 https://huggingface.co/shibing624/bert4ner-base-chinese 。在联网的准备机可用 `hf download` 从国内镜像下载这五个文件。已有本地权重时，可直接校验文件。
 
 ```bash
-.venv-model/bin/hf download shibing624/bert4ner-base-chinese --revision 5d660ed2aa9da482bf2d99c6bc8cf2ce66758f6a --local-dir .artifacts/model-source/bert4ner-base-chinese
+HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}" .venv-model/bin/hf download shibing624/bert4ner-base-chinese \
+  config.json tokenizer_config.json special_tokens_map.json vocab.txt model.safetensors \
+  --revision 5d660ed2aa9da482bf2d99c6bc8cf2ce66758f6a \
+  --local-dir .artifacts/model-source/bert4ner-base-chinese
 export CP_SOURCE_MODEL_DIR=$PWD/.artifacts/model-source/bert4ner-base-chinese
 # 如已有权重，将该变量设为实际本地目录即可。
 python3 -B scripts/model/export.py --source "$CP_SOURCE_MODEL_DIR" --check-source
@@ -38,7 +41,7 @@ Rust 进程动态加载 libonnxruntime.so，不启动 Python。可使用 ONNX Ru
 
 ```bash
 export CP_DETECTOR_MODEL_DIR=$PWD/models/bert4ner-base-chinese
-export CP_DETECTOR_ORT_LIBRARY=$(find "$PWD/.venv-model/lib" -path '*/onnxruntime/capi/libonnxruntime.so*' -type f -print -quit)
+export CP_DETECTOR_ORT_LIBRARY=$(find -H "$PWD/.venv-model"/lib* -path '*/onnxruntime/capi/libonnxruntime.so*' -type f -print -quit)
 ./censorprivacy doctor
 cargo build --locked --release --bins
 bash scripts/test/detector.sh --integration

@@ -73,7 +73,7 @@ custom:
 
 部署参数和类别选择统一放在源码目录的 `config.yaml`。随附配置设置 `detection.categories: all`，开启全部类别；填写列表则只检测所列类别，省略该项、填写 `null` 或 `[]` 则关闭按类别检测。业务规则放在 `custom` 下，TTL 在 `server.ttl_seconds` 中设置，NER 参数在 `ner` 下管理。详细字段、优先级与容器挂载见 [统一配置](configuration.md)。
 
-当前有 16 个内置类别：`ADDRESS` 专指通讯/邮寄地址，`IP_ADDRESS` 独立检测 IP；`MEDICAL_INFO` 已移除，旧类别列表需删去该项。NER 同时服务 `PERSON / ORG / LOCATION / DATE`，四类全部关闭后自动跳过模型加载与推理，仅关闭前三类而保留 DATE 仍会运行模型。规则模式示例及性能边界见 [类别选择与 NER 开销](configuration.md#类别选择与-ner-开销)。
+当前有 16 个内置类别：`ADDRESS` 专指通讯/邮寄地址，`IP_ADDRESS` 独立检测 IP；`MEDICAL_INFO` 已移除，旧类别列表需删去该项。NER 同时服务 `PERSON / ORG / LOCATION / DATE`，四类全部关闭后自动跳过模型加载与推理，仅关闭前三类而保留 DATE 仍会运行模型。规则模式示例及性能边界见 [类别选择与 NER 开销](configuration.md#类别选择)。
 
 ### 2.3 启动并检查
 

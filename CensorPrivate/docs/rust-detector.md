@@ -4,7 +4,7 @@
 
 网关、TLS broker 和检测页面共用 Rust 正则、规则与 NER。固定本地模型为 `shibing624/bert4ner-base-chinese`，使用 FP32 ONNX、Rust tokenizers 与 ONNX Runtime，支持 CPU、NVIDIA CUDA 或华为昇腾 CANN；生产不启动 Python，不在线下载模型。
 
-首次使用先按 [构建步骤](build-and-deploy.md#4-准备检测资源) 下载/导出资源，再按本页配置路径。模型导出细节见 [模型工具](../scripts/model/README.md)。
+AgentCensor 的 `bash agentcensor install --privacy` 会准备 CPU 模型和运行库，启动失败时先核对[统一安装路径](build-and-deploy.md#统一安装后的模型位置)。只执行 Cargo 编译时，再按[手工构建步骤](build-and-deploy.md#41-下载原始模型)准备资源。模型导出细节见 [模型工具](../scripts/model/README.md)。
 
 ## 1. 资源清单
 
@@ -17,7 +17,7 @@
 | `export-validation.json` | 导出数值报告；完整打包时使用 |
 | `libonnxruntime.so` | 与平台及 ort API 匹配的原生运行库，版本文件名也可用 |
 
-模型目录与原生库路径分别配置。安装脚本不复制这两类资源；standalone 完整包会包含并自动定位它们。
+模型目录与原生库路径分别配置。统一安装和 standalone 完整包都提供这两项资源，并通过安装布局自动定位。
 
 ## 2. 配置路径
 
@@ -125,4 +125,4 @@ Rust 依赖锁定 ort `2.0.0-rc.10`、tokenizers `0.21.4`；本机验收使用 O
 | `models/`、源权重、运行库、虚拟环境 | 本地准备或随独立交付包分发的资源 | 否 |
 | `offline/` | 完整 Python 迁移与对照资料，仅本地保留 | 否 |
 
-公开构建、模型导出和必要回归均使用仓库内文件，不依赖 `offline/`。固定合成样本验证迁移与回归，不能证明任意业务召回率。迁移来源和实际验证结果见 [验收记录](validation.md)。
+公开构建、模型导出和必要回归均使用仓库内文件，不依赖 `offline/`。固定合成样本用于验证迁移与回归。模型导出时的数值校验和报告见[模型工具说明](../scripts/model/README.md)。

@@ -178,4 +178,4 @@ node scripts/test/xiaoo-web.mjs target/debug/censorprivacy /path/to/xiaoO/target
 
 检测台脚本可用 `CP_PLAYWRIGHT_MODULE` 指定本地 Playwright 模块目录，`CHROMIUM_EXECUTABLE` 指定浏览器，`CP_WEB_SCREENSHOT_DIR` 指定截图目录（默认 `.artifacts/detector-web/`）。DSH 浏览器脚本从 Harness 依赖加载 Playwright，可用 `CP_BROWSER_EXECUTABLE` 指定浏览器。DSH 为源码目录时，脚本将官方 `apps/web/tests/pin-browse-picker.overlay.yml` 写入测试专用 DSH_HOME，使用页面内目录选择器完成自动化验收。浏览器与系统依赖须自行准备。
 
-`xiaoo-gateway.mjs` 追加第 3 个参数 `/绝对路径/managed` 时复用该目录的云连接与凭据，另建独立网关，会实际调用模型。其余上述浏览器/包验收默认使用本机模拟上游。实际执行范围与历史结果见 [验收记录](validation.md)。
+`xiaoo-gateway.mjs` 追加第 3 个参数 `/绝对路径/managed` 时复用该目录的云连接与凭据，另建独立网关，会实际调用模型。其余上述浏览器/包验收默认使用本机模拟上游。交付前按[打包验收](binary-distribution.md#43-执行与验收)重新执行所选检查。

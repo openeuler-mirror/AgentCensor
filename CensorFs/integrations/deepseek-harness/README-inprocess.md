@@ -1,5 +1,8 @@
 # CensorFS × DeepSeek Harness — In-Process Subagent Model
 
+> 当前部署提示：本文保留早期进程内路径重写方案的设计与实测记录。当前 DSH `0.2.2-rc.1` 使用 Namespace Runner，请使用同目录 [集成指南](README.md#进程内-namespace-runner) 中的现行命令；已删除模块和旧版本 peer 安装步骤不再作为当前部署方式。
+
+
 > **⚠️ 历史文档**：本文描述的"宿主内子代理 + 工具参数路径重写"架构已被
 > `feature/in-process-runner-local` 合并带来的 **Namespace Runner 模型**取代
 > （见 README.md「两条路线的边界」）。所述的路径重写层与 P0 沙箱补丁

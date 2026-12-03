@@ -61,4 +61,4 @@ TLS direct 保持客户端原连接，hook 在加密前暂存完整请求，brok
 
 网关只保护发到其入口的请求。`censorprivacy run` 另建网络、挂载、PID/IPC、权限与 seccomp 边界，约束后代绕行。工作区必须专属，额外运行依赖显式批准。namespace 身份或人口无法确认时保留保护规则。`censorprivacy tls-run` 是协作接入，不替代强制隔离。
 
-部署见 [构建教程](build-and-deploy.md)，日常使用与 DSH 见 [使用手册](usage.md)，可重复验证见 [验收记录](validation.md)。
+部署见 [构建教程](build-and-deploy.md)，日常使用与 DSH 见 [使用手册](usage.md)，可重复验证见 [测试与验收](scripts.md#4-测试与验收)。

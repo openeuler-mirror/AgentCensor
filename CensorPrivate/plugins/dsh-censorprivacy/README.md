@@ -12,7 +12,9 @@
 - 已安装或构建 DSH。验证版本为 **`0.2.2-rc.1`**，需要 **Node ≥24.9.0**；安装步骤见 [使用手册](../../docs/usage.md#32-deepseek-harness浏览器聊天)。
 - 实际模型请求需要有效的 provider API Key；本项目的模拟演示无需云 Key。
 
-以下两种接入方式任选其一。日常使用推荐方式一，启动器会自动加载插件并准备独立配置。
+已有 `.tgz` 时可直接[通过插件包安装](#方式二通过插件包安装)。也可通过 CensorPrivacy 启动器自动准备独立配置。
+
+通过 AgentCensor 安装原生组件后，首次运行 `/usr/local/bin/censorprivacy init`，再执行 `./agentcensor dsh web --privacy` 即可打开独立 Web。AgentCensor 会准备 npm 版 DSH，启动或复用网关。要与其它组件共用同一 Web，则使用 [AgentCensor 批量安装](../../../README.md#3-一次安装四个组件的插件)。
 
 ### 方式一：通过 CensorPrivacy 启动（推荐）
 
@@ -43,17 +45,39 @@
 
 此方式自动复用当前网关的模型与凭据，**无需再执行手动插件安装命令**，也不会修改现有 DSH profile。
 
-### 方式二：手动安装到自己的 DSH profile
+<a id="方式二手动安装到自己的-dsh-profile"></a>
 
-需要自行管理 DSH profile 时，使用官方插件命令安装本地插件目录：
+### 方式二：通过插件包安装
+
+通过 AgentCensor 统一安装后，首次连接填入真实模型和凭据。已有网关时直接执行 `check`：
 
 ```bash
-dsh plugin --profile 隔离profile add /绝对路径/plugins/dsh-censorprivacy
+/usr/local/bin/censorprivacy init --upstream https://api.deepseek.com --model-id deepseek-flash
+/usr/local/bin/censorprivacy start
+/usr/local/bin/censorprivacy check
 ```
 
-将 `隔离profile` 替换为自己的 profile 名称，例如privacy，将路径替换为插件所在的绝对路径。
+在启动 DSH 的终端加载当前实例的地址、模型和本机网关 token。自定义端口、模型或 `--config-dir` 时填写对应值：
 
-该命令完成插件安装；网关连接、模型和认证仍需配置。随包的 [cordis.patch.yml](cordis.patch.yml) 从环境变量读取连接参数，gateway 模式所需的主要变量如下：
+```bash
+export CP_DSH_MODE=gateway
+export CP_DSH_BASE_URL=http://127.0.0.1:8775
+export CP_DSH_MODEL=deepseek-flash
+export CENSORPRIVACY_URL="$CP_DSH_BASE_URL"
+privacy_config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/censorprivacy/managed"
+export CENSORPRIVACY_TOKEN="$(<"$privacy_config_dir/gateway.token")"
+```
+
+使用实际的 DSH 可执行文件和 `.tgz` 路径：
+
+```bash
+/绝对路径/bin/dsh plugin --profile web add /绝对路径/dsh-censorprivacy-0.3.2.tgz
+/绝对路径/bin/dsh web
+```
+
+与 Scope 会话代理一起用时，还需把同一个 Privacy 包加入 `headless`，使 worker 使用同一个网关。添加后重启 Web 并新建会话。[四组件安装命令](../../../README.md#3-一次安装四个组件的插件)
+
+随包的 [cordis.patch.yml](cordis.patch.yml) 从环境变量读取连接参数，gateway 模式所需的主要变量如下：
 
 | 环境变量 | 填写内容 |
 | --- | --- |
@@ -62,7 +86,7 @@ dsh plugin --profile 隔离profile add /绝对路径/plugins/dsh-censorprivacy
 | `CENSORPRIVACY_URL` | 本机私密工具 broker 地址，通常与网关 origin 相同 |
 | `CENSORPRIVACY_TOKEN` | 当前网关的认证 token，非 provider API Key |
 
-启动 DSH 时需使用同一 profile，并让进程继承这些变量。其他参数见 [配置参考](#配置参考)。插件包含已构建的浏览器文件，没有 npm 运行依赖。
+以后启动同一 profile 时，重新加载这些变量。插件包含已构建的浏览器文件，没有 npm 运行依赖。[其他配置](#配置参考)
 
 ## 查看隐私对比
 
