@@ -12,7 +12,7 @@ jobs:
       - run: bash scripts/check-commit-size.sh --all
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: '1.85.1'
+          toolchain: '1.96.0'
           components: rustfmt, clippy
       - uses: actions/setup-node@v4
         with:

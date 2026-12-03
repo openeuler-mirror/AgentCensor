@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-rust_version=1.82.0
+rust_version=1.96.0
 install_deps=0
 with_tests=0
 offline=0
@@ -147,10 +147,10 @@ if (( with_tests == 1 )); then
     exit 2
   fi
   TMPDIR="$test_tmp" cargo +"$rust_version" test \
-    --workspace --all-targets "${cargo_flags[@]}"
+    -p 'censorfs*' --all-targets "${cargo_flags[@]}"
 fi
 
-cargo +"$rust_version" build --workspace --release "${cargo_flags[@]}"
+cargo +"$rust_version" build -p 'censorfs*' --release "${cargo_flags[@]}"
 bash scripts/install-censorfs-links.sh "$repo_root/target/release"
 
 echo
