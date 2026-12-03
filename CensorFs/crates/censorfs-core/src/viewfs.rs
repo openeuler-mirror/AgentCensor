@@ -1,5 +1,6 @@
 use crate::codec;
 use crate::error::{ErrorCode, Result, CensorFsError};
+use crate::fault::FaultInjector;
 use crate::ids::*;
 use crate::model::*;
 use crate::persist::Persistence;
@@ -387,6 +388,7 @@ pub struct TicketRuntime {
     pub meta: RwLock<TicketMeta>,
     pub overlay: RwLock<BTreeMap<LogicalPath, OverlayEntry>>,
     upper: UpperDirectory,
+    fault: Arc<FaultInjector>,
     delta_path: PathBuf,
     /// Buffered journal writer: frame appends become memcpy under the lock
     /// (meta-create hot path) instead of a syscall per frame; durability is
@@ -414,7 +416,11 @@ pub struct TicketRuntime {
 }
 
 impl TicketRuntime {
-    pub fn new(meta: TicketMeta, ticket_dir: &Path) -> Result<Self> {
+    pub fn new(
+        meta: TicketMeta,
+        ticket_dir: &Path,
+        fault: Arc<FaultInjector>,
+    ) -> Result<Self> {
         let upper = UpperDirectory::open(ticket_dir.join("upper"))?;
         let delta_path = ticket_dir.join("delta.log");
         if !delta_path.exists() {
@@ -427,6 +433,7 @@ impl TicketRuntime {
             meta: RwLock::new(meta),
             overlay: RwLock::new(BTreeMap::new()),
             upper,
+            fault,
             delta_path,
             delta_file: Mutex::new(delta_file),
             delta_seq: AtomicU64::new(0),
@@ -795,69 +802,90 @@ impl TicketRuntime {
         }
     }
 
+    fn restore_pending(&self, path: &LogicalPath, mut pending: PendingWrite) {
+        pending
+            .flush
+            .get_or_insert_with(FlushCursor::default)
+            .poisoned = true;
+        let mut state = self.pending.lock();
+        if let Some(current) = state.map.get_mut(path) {
+            current
+                .flush
+                .get_or_insert_with(FlushCursor::default)
+                .poisoned = true;
+        } else {
+            state.bytes += pending.size;
+            state.map.insert(path.clone(), pending);
+        }
+    }
+
     /// Turn a staged write into a real upper-layer object and record it in
     /// the overlay plus the delta journal (single Upsert frame). A reserved
     /// name from a deferred creation is honored so the overlay entry (and
     /// the journal frame) keep referencing one stable object.
     fn materialize_pending(&self, path: &LogicalPath, mut pending: PendingWrite) -> Result<()> {
-        let (storage_name, size, mode, atime_ns, mtime_ns) = {
-            let guard = pending.data.read();
-            let len = guard.len();
-            let (storage_name, size) = match pending.storage_name.clone() {
-                Some(name) => {
-                    let poisoned = pending
-                        .flush
-                        .as_ref()
-                        .is_some_and(|flush| flush.poisoned);
-                    if poisoned {
-                        // The streamed object may hold stale or partial bytes;
-                        // a full rewrite restores the invariant that the
-                        // object equals the buffer.
-                        self.upper.write_named(&name, &guard)?;
-                    } else {
-                        // Only the dirty granules are missing from the object.
-                        // Copy them while the buffer is locked, then write every
-                        // range under a single object open: a batched
-                        // materialization of a random workload writes hundreds of
-                        // granules with one `open` instead of one per granule.
-                        let runs = match pending.flush.as_mut() {
-                            Some(flush) => flush.take_dirty(len),
-                            None => vec![(0, len)],
-                        };
-                        let total: usize = runs.iter().map(|(from, to)| to - from).sum();
-                        let mut payload = Vec::with_capacity(total);
-                        for (from, to) in &runs {
-                            payload.extend_from_slice(&guard[*from..*to]);
+        let result = (|| {
+            self.fault.checkpoint("upper.before_write")?;
+            let (storage_name, size, mode, atime_ns, mtime_ns) = {
+                let guard = pending.data.read();
+                let len = guard.len();
+                let (storage_name, size) = match pending.storage_name.clone() {
+                    Some(name) => {
+                        let poisoned = pending
+                            .flush
+                            .as_ref()
+                            .is_some_and(|flush| flush.poisoned);
+                        if poisoned {
+                            // The streamed object may hold stale or partial bytes;
+                            // a full rewrite restores the invariant that the
+                            // object equals the buffer.
+                            self.upper.write_named(&name, &guard)?;
+                        } else {
+                            // Only the dirty granules are missing from the object.
+                            // Copy them while the buffer is locked, then write every
+                            // range under a single object open: a batched
+                            // materialization of a random workload writes hundreds of
+                            // granules with one `open` instead of one per granule.
+                            let runs = match pending.flush.as_mut() {
+                                Some(flush) => flush.take_dirty(len),
+                                None => vec![(0, len)],
+                            };
+                            let total: usize = runs.iter().map(|(from, to)| to - from).sum();
+                            let mut payload = Vec::with_capacity(total);
+                            for (from, to) in &runs {
+                                payload.extend_from_slice(&guard[*from..*to]);
+                            }
+                            drop(guard);
+                            self.upper.write_runs(&name, &runs, &payload, len as u64)?;
                         }
-                        drop(guard);
-                        self.upper.write_runs(&name, &runs, &payload, len as u64)?;
+                        (name, len as u64)
                     }
-                    (name, len as u64)
-                }
-                None => self.upper.write_new(&guard)?,
+                    None => self.upper.write_new(&guard)?,
+                };
+                (storage_name, size, pending.mode, pending.atime_ns, pending.mtime_ns)
             };
-            (storage_name, size, pending.mode, pending.atime_ns, pending.mtime_ns)
-        };
-        let entry = OverlayEntry::File {
-            storage_name,
-            mode,
-            atime_ns,
-            mtime_ns,
-            size,
-        };
-        self.overlay.write().insert(path.clone(), entry.clone());
-        self.append_delta(DeltaOp::Upsert, path.clone(), None, Some(entry))
+            let entry = OverlayEntry::File {
+                storage_name,
+                mode,
+                atime_ns,
+                mtime_ns,
+                size,
+            };
+            self.overlay.write().insert(path.clone(), entry.clone());
+            self.append_delta(DeltaOp::Upsert, path.clone(), None, Some(entry))
+        })();
+        if result.is_err() {
+            self.restore_pending(path, pending);
+        }
+        result
     }
 
     fn materialize_all_pending(&self) -> Result<()> {
-        let staged: Vec<(LogicalPath, PendingWrite)> = {
-            let mut state = self.pending.lock();
-            let staged: Vec<_> = state.map.drain().collect();
-            state.bytes = 0;
-            staged
-        };
-        for (path, pending) in staged {
-            self.materialize_pending(&path, pending)?;
+        let paths: Vec<LogicalPath> = self.pending.lock().map.keys().cloned().collect();
+        for path in paths {
+            if let Some(pending) = self.take_pending(&path) {
+                self.materialize_pending(&path, pending)?;
+            }
         }
         Ok(())
     }
@@ -1038,7 +1066,10 @@ impl TicketRuntime {
             self.freeze_cv.wait_for(&mut wait, deadline - now);
         }
         drop(wait);
-        self.sync_private_state()?;
+        if let Err(error) = self.sync_private_state() {
+            self.meta.write().state = TicketState::Open;
+            return Err(error);
+        }
         Ok(self.overlay.read().clone())
     }
 }
@@ -1716,7 +1747,14 @@ impl ViewEngine {
         let _mutation = ticket.mutation()?;
         let _paths = ticket.path_locks.shared();
         let size = {
-            buffer.write().resize(size, 0);
+            let mut data = buffer.write();
+            if size > data.len() {
+                let additional = size - data.len();
+                data.try_reserve_exact(additional).map_err(|_| {
+                    CensorFsError::new(ErrorCode::NoSpace, "file size exceeds available memory")
+                })?;
+            }
+            data.resize(size, 0);
             size
         };
         if linked {
@@ -1892,6 +1930,12 @@ impl ViewEngine {
         let mut data = self.read_file(view_id, &path)?;
         let size = usize::try_from(size)
             .map_err(|_| CensorFsError::bad_request("file size exceeds address space"))?;
+        if size > data.len() {
+            let additional = size - data.len();
+            data.try_reserve_exact(additional).map_err(|_| {
+                CensorFsError::new(ErrorCode::NoSpace, "file size exceeds available memory")
+            })?;
+        }
         data.resize(size, 0);
         self.write_file(view_id, path, &data)
     }
