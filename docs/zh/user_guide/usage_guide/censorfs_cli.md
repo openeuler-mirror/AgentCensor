@@ -21,6 +21,8 @@ censorfs-ls --branch main /
 
 正确顺序是：准备导入目录、初始化实例、启动 daemon、运行在线命令。
 
+以下命令在 AgentCensor 的 `CensorFs/` 目录执行；先运行 `cargo build -p 'censorfs*' --release --locked`，再用 `bash scripts/install-censorfs-links.sh "$PWD/target/release"` 生成可读命令链接。已完成本机安装时，也可直接使用安装目录中的命令。
+
 ```bash
 export PATH="$PWD/target/release:$PATH"
 export CENSORFS_DEMO_ROOT=/data/censorfs-demo

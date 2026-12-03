@@ -1,6 +1,6 @@
 label: AgentCensor 用户指南
 isManual: true
-description: 以 CensorPivot 为统一入口，按事务编排、文件隔离、安全治理和运行观测四个组件介绍 AgentCensor 的安装与使用
+description: 按事务编排、文件隔离、安全治理、隐私保护和运行观测介绍 AgentCensor 的安装与使用
 sections:
 
 - label: AgentCensor 简介
@@ -34,6 +34,11 @@ sections:
     href: ./usage_guide/censorguard.md
   - label: DSH 插件与进程树保护
     href: ./component_guide/censorguard_dsh.md
+
+- label: CensorPrivacy · 隐私保护
+  sections:
+  - label: 构建、网关与 Agent 接入
+    href: ../../../CensorPrivate/docs/README.md
 
 - label: CensorScope · 运行观测
   sections:

@@ -3,6 +3,19 @@
 本文档用于在一台 Linux 主机上从源码安装并运行完整 AgentCensor。CensorPivot 不是
 CensorFS、CensorGuard、CensorScope 的替代品；它需要三个组件的二进制、配置和 daemon。
 
+只体验 Scope、Guard、Privacy、FS 四个基础组件时，在仓库根目录运行：
+
+```bash
+./agentcensor deps
+./agentcensor install
+# 可组合选装，例如只安装 Scope 与 Guard
+./agentcensor install --scope --guard
+```
+
+本机安装由脚本在写系统目录时通过 sudo 提权，DSH 插件按实际使用者安装。
+下面保留 Pivot 统一服务的完整部署流程；其 supervisor 管理 FS、Guard 和 Scope，
+Privacy 按独立网关运行。已有组件实例时，应先确认服务归属，避免重复启动。
+
 `cargo build` 和 `cargo test` 只生成、测试当前项目的文件，不会创建系统用户，也不会把
 组件安装到 `/usr`。如果直接执行 README 中旧的手工目录命令，出现：
 
@@ -18,7 +31,7 @@ sudo: 未知用户 censorpivot
 支持的完整运行环境是 Linux、systemd、cgroup v2、FUSE、BTF 和已启用 BPF LSM 的内核。
 需要以下构建工具：
 
-- Rust/Cargo；CensorScope 当前要求 Rust 1.90+；
+- Rust/Cargo；统一构建使用仓库固定的 Rust 1.96.0；
 - `make`、clang 17+、`llvm-strip`、`bpftool` 和 libbpf 头文件；
 - `sudo`、`systemd`、`useradd`、`groupadd`；
 - CensorFS 持久化目录应位于本地 ext4 或 XFS，而不是 NFS、OverlayFS 或 tmpfs。
@@ -169,7 +182,16 @@ systemd 先停止 Pivot，再向统一 supervisor 发送 `SIGTERM`。`censord` �
 ## 6. 安装 DSH 组合插件
 
 原生 daemon 正常后，再安装一个包含 FS、Guard、Scope 的 CensorPivot DSH 组合插件。
-它需要 Node.js 22+、pnpm 和 DSH `0.1.5-rc.2`：
+它需要 Node.js ≥24.9、pnpm 11.28.5 和 DSH `0.2.2-rc.1`。先从官方源码构建 DSH：
+
+```bash
+git clone --branch dsh-v0.2.2-rc.1 https://github.com/deepseek-ai/deepseek-harness.git /path/to/deepseek-harness
+cd /path/to/deepseek-harness
+pnpm install
+pnpm run build
+```
+
+回到 AgentCensor 仓库根目录安装组合插件：
 
 ```bash
 CensorPivot/scripts/install-dsh-censorpivot.sh
@@ -207,8 +229,8 @@ pnpm dsh web
 
 若更新了本仓库中的 Guard 或 Scope 插件，请重新执行上面的组合插件安装命令，并重启
 `dsh web`。只运行 `cargo build` 不会刷新 Web profile 中已安装的 npm 包。可以用
-`pnpm dsh plugin --profile web list --depth 0` 核对：Guard 至少为 `0.5.1`，
-Scope session proxy 至少为 `0.1.4`。源码版 DSH 的 Web 与 headless worker 应从同一
+`pnpm dsh plugin --profile web list --depth 0` 核对：Guard 为 `0.5.0`，
+Scope session proxy 为 `0.1.8`（以当前源码各 `package.json` 为准）。源码版 DSH 的 Web 与 headless worker 应从同一
 `DSH_ROOT` 启动；若启动 Web 的工作目录不是 DSH 源码根，请同时设置
 `DSH_ROOT=/absolute/path/to/deepseek-harness`。
 
@@ -280,5 +302,12 @@ sudo CensorPivot/scripts/install-agentcensor.sh --force-config pivot
 
 ### `cargo test` 显示两个 Guard launcher 测试为 ignored
 
-这是正常结果。这两个测试明确要求已经安装真实 `censorguard-exec`，普通单元测试不会自动
-运行它们；`test result: ok` 表示测试成功。完整主机安装后可按测试提示单独运行 ignored 测试。
+这是旧版 launcher 接入时的测试行为。当前版本由 Pivot runner 通过 `register_self` 接入 Guard，
+不再依赖 `censorguard-exec`。更新源码后，在 `CensorPivot/` 目录运行现行注册与迁移测试：
+
+```bash
+cargo test --test guard_launcher
+cargo test --test guard_migration
+```
+
+`test result: ok` 表示测试成功；真实 FUSE、cgroup 和内核策略仍需目标机验收。

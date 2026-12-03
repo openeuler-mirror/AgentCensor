@@ -8,8 +8,8 @@
   <code>v0.1</code>
   · <code>openEuler 24.03</code>
   · <code>Linux 6.6 / 6.12</code>
-  · <code>AArch64 / 鲲鹏</code>
-  · <code>Rust 1.82</code>
+  · <code>x86_64 / AArch64</code>
+  · <code>Rust 1.96</code>
 </p>
 
 <p>
@@ -120,18 +120,18 @@ v0.1 尚不支持 symlink、hardlink、xattr、ACL、设备节点、FIFO、socke
 - **备份、复制与灾备**：一致性快照、增量导出/导入、远端 Object 复制、恢复点验证和跨机器灾难恢复。
 - **在线升级**：带回滚保护的磁盘格式迁移、daemon 升级和 FUSE Session 生命周期治理。
 - **更完整的 Linux 语义**：在安全模型明确后按需支持 xattr、ACL、受控 symlink/hardlink、配额和更完整的 mmap 语义。
-- **多架构交付**：在保持磁盘格式兼容的前提下增加 x86-64 构建、发行包、兼容性矩阵和持续集成。
+- **多架构交付**：在保持磁盘格式兼容的前提下完善 x86_64/AArch64 发行包、兼容性矩阵和持续集成，补齐两种架构的目标机验收。
 
 ## 支持平台
 
-正式构建目标如下：
+当前提供 x86_64 与 AArch64 构建入口；以下是 openEuler 鲲鹏环境的部署要求，构建成功仍需配合目标机 FUSE 验收：
 
 | 项目 | 要求 |
 |---|---|
-| 服务器 | 鲲鹏或其他 AArch64 服务器 |
+| 服务器 | x86_64 或 AArch64（含鲲鹏）服务器 |
 | 操作系统 | openEuler 24.03 LTS |
 | 内核 | Linux 6.6 或 6.12；最低要求为 6.6 |
-| Rust | 1.82.0，由 `rust-toolchain.toml` 固定 |
+| Rust | 1.96.0，由 `rust-toolchain.toml` 固定 |
 | 持久化目录 | 同一块本地 XFS 或 ext4 |
 | FUSE 数据面 | 内核 FUSE、`/dev/fuse`、`fuse3` 用户态工具 |
 
@@ -139,9 +139,10 @@ NFS、CIFS、OverlayFS、tmpfs 和 FUSE 文件系统不能作为生产持久化�
 
 ## 一键构建
 
-在 openEuler 24.03 AArch64 服务器的源码根目录执行：
+在 openEuler 24.03 AArch64 服务器上，从 AgentCensor 仓库根目录进入组件执行：
 
 ```bash
+cd CensorFs
 bash scripts/build-openeuler-aarch64.sh --install-deps
 ```
 
@@ -149,7 +150,7 @@ bash scripts/build-openeuler-aarch64.sh --install-deps
 
 1. 检查 AArch64、openEuler 和 Linux 6.6 以上内核；
 2. 使用 `dnf` 安装 GCC、构建工具、FUSE、`jq` 等依赖；
-3. 安装并固定 Rust 1.82.0；
+3. 安装并固定 Rust 1.96.0；
 4. 使用 `Cargo.lock` 执行 release 构建；
 5. 在 `target/release` 中为全部 `censorfs-*` 命令创建指向同一个 `censorfs` 二进制的符号链接。
 
@@ -263,7 +264,7 @@ wait "$CENSORFS_DAEMON_PID" 2>/dev/null || true
 ```bash
 mkdir -p /data/censorfs-test-tmp
 TMPDIR=/data/censorfs-test-tmp \
-  cargo +1.82.0 test --workspace --all-targets --locked
+  cargo +1.96.0 test -p 'censorfs*' --all-targets --locked
 ```
 
 真实 FUSE 和 Mount Namespace smoke 测试需要 root、`/dev/fuse`、`jq`，并要求测试父目录位于本地 XFS/ext4：
