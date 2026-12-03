@@ -184,7 +184,7 @@ export class FuseProvider {
     // 启动子进程：root 直接跑 mounterBin，非 root 走 sudo 包装
     const mounterBin = resolveMounterCommand(this.config)
     const child = spawn(mounterBin, mounterArgs, {
-      cwd: '/workspace',
+      cwd: this.config.controlPlaneCwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,

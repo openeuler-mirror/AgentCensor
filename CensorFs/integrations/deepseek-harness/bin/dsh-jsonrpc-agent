@@ -118,7 +118,9 @@ fi
 
 export DSH_CENSORFS_MODEL="${MODEL:-deepseek-flash}"
 export DSH_CENSORFS_PROVIDER="${PROVIDER:-deepseek-official}"
-PATCH="$(dirname "$(readlink -f "$0")")/../src/fuse-child.patch.yml"
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+PATCH="$SCRIPT_DIR/dsh-jsonrpc-agent.patch.yml"
+[ -r "$PATCH" ] || PATCH="$SCRIPT_DIR/../src/fuse-child.patch.yml"
 if [ -n "$RESULT_FILE" ]; then
   exec "$DSH_BIN" --profile headless --patch "$PATCH" "$TASK" >"$RESULT_FILE" 2>&1
 fi

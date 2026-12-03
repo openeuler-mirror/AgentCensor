@@ -8,3 +8,4 @@ node_modules/
 *.tgz.sha256
 __pycache__/
 *.pyc
+/censorfs-explore.env
