@@ -10,10 +10,9 @@ import { controlLoop } from '../lib/worker.mjs'
 import { nativeHarness } from './native-harness.mjs'
 
 const sourceAccumulator = join(process.env.DSH_ROOT, 'packages/api/session-controller/src/assistant-stream.ts')
-const controllerRoot = dirname(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-api-session-controller/package.json')))
 const accumulatorPath = existsSync(sourceAccumulator)
   ? sourceAccumulator
-  : join(controllerRoot, 'lib/types/assistant-stream.js')
+  : join(dirname(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-api-session-controller/package.json'))), 'lib/types/assistant-stream.js')
 const { SessionAssistantStreamAccumulator } = await import(pathToFileURL(accumulatorPath).href)
 
 test('worker model changes use the native selection for each request and preserve an in-flight request', async t => {
