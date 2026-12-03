@@ -1,0 +1,29 @@
+name: AgentCensor Linux build
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install FS alone from a fresh checkout
+        run: |
+          DESTDIR="$RUNNER_TEMP/fs-image" ./agentcensor install --fs
+          test -x "$RUNNER_TEMP/fs-image/usr/libexec/censorfs/censorfsd"
+          test -L "$RUNNER_TEMP/fs-image/usr/local/bin/censorfs-init"
+          test ! -e target/release/censorguardd
+          test ! -e target/release/censorprivacy
+          test ! -e target/release/censorscoped
+      - name: Build the four components and BPF objects on the host architecture
+        run: ./agentcensor build
+      - name: Smoke-test native executables
+        run: |
+          target/release/censorfs --help
+          target/release/censorprivacy --version
+          target/release/censorscopectl --help
+          target/release/censorguardd launch --config CensorGuard/config/base.yaml --check-config
