@@ -58,49 +58,60 @@ Web profile（父进程，控制面）
 
 排名规则是一个可解释的 MVP Judge：`passed` 与 `unvalidated` 两个层级从高到低排序，仅淘汰显式 `failed` 或 `requiredPassed` 不通过的方案；同层内再按失败检查数、变更路径数和耗时排序。主 Agent 仍应结合任务语义解释优劣；排名不会自动发布。
 
-## 安装（当前唯一路径：从源码仓）
+## 使用已打包的 DSH 插件
 
-插件尚未发布到 npm registry——**唯一受支持的安装方式是从源码仓打包后 tarball 安装**。目标机须为 openEuler/Linux，具备 `/dev/fuse`、mount namespace 与 XFS/ext4 backing store。
+仓库根目录 `dist/dsh/censorfs-deepseek-harness-0.2.3.tgz` 是统一分发包，同时包含事件模块。按产品流程完成本机安装后，在 DSH 源码目录用官方命令安装同一个包到两个 profile，再加载运行环境并启动。[四步快速开始](../../../README.md#quick-start)
+
+先启动或复用 FS daemon，准备 FUSE、`bubblewrap` 和挂载权限。以实际运行 DSH 的用户执行，下面的路径替换为实际的 AgentCensor 仓库。[准备服务和权限](#从-agentcensor-安装)
 
 ```bash
-# 0) 获取源码（安装机与构建机可以是同一台）
-git clone https://gitcode.com/cloudyyy1234/BranchorFS
-cd CensorFS
-
-# 1) CensorFS 二进制（censorfs / censorfsd / censorfs-mounter）
-#    有 release 归档： CENSORFS_RELEASE_URL=… ./scripts/install-censorfs-binaries.sh
-#    没有归档就本地构建：source ~/.cargo/env && cargo build --release --locked
-#                        然后自行 install 到 $PATH 或改 CENSORFS_COMMAND/MOUNTER 指向 target/release
-
-# 2) 打包两个插件 tarball（主插件 + event-exporter）
-./scripts/package-explore.sh ./dist/explore
-
-# 3) 目标机部署（安装适配器、装进 web/headless profile、写出环境文件）
-#    凭据文件必须自备：/secure/.credentials.yaml（dsh 官方凭据层，子进程经 sudo env_reset 后唯一可靠的 key 来源）
-DSH_CREDENTIALS_FILE=/secure/.credentials.yaml ./scripts/deploy-explore.sh ./dist/explore
-source ./censorfs-explore.env
-
-# 4) 数据面
-./integrations/deepseek-harness/demos/run-demo.sh code-fix /some/xfs-or-ext4/dir   # init store + daemon + demo
+pnpm dsh plugin --profile web add /路径/AgentCensor/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz
+pnpm dsh plugin --profile headless add /路径/AgentCensor/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz
+source /路径/AgentCensor/scripts/dsh-env.sh
+pnpm dsh web
 ```
 
-> Registry 直装（`dsh plugin --profile web add @censorfs/deepseek-harness` 等）在插件发布到 npm/gitcode packages **之后**才可用；发布前请勿使用该写法。
+环境脚本为普通用户设置 `CENSORFS_MOUNTER=/usr/libexec/censorfs/dsh-mounter`，统一安装提供该包装脚本，实际调用仍需要管理员授予 mounter 权限。默认使用进程内探索。复用 `agentcensord` 时，确保用户有权限连接统一实例的 FS socket。使用下文旧式双包部署的完整子进程模式时，子进程还需在其 PATH 上找到 DSH、相容的 Node 和凭据。[凭据、Node 和挂载权限](#从-agentcensor-安装)
+
+与 Scope 和 Privacy 一起运行时，按 [四组件安装命令](../../../README.md#3-一次安装四个组件的插件) 将 FS 主插件也装入 `headless`，并以进程内模式启动，让探索任务使用当前会话的模型连接。
+
+<a id="安装当前唯一路径从源码仓"></a>
+
+## 从 AgentCensor 安装
+
+从 AgentCensor 仓库根目录执行。先按[本地服务指南](../../README.md#本地服务)启动 FS。若 `agentcensord.service` 已经管理 FS，直接复用 `/run/censorfs/control.sock` 上的实例。首次启动时可导入一个包含普通文件的小型测试目录，之后从 `main` 分支创建候选。然后准备 Node.js ≥24.9、pnpm 和 DSH 0.2.2-rc.1。[DSH 安装命令](../../../README.md#dsh-setup)
+
+挂载需要 `/dev/fuse` 和 mount namespace，`/censorfs-doctor` 还检查 `bwrap`（由 `bubblewrap` 包提供）。管理员可将运行 DSH 的受信用户加入 `censorfs` 组以访问控制套接字，重新登录后生效。普通用户使用插件时需已获准通过 `sudo -n` 调用 `/usr/libexec/censorfs/censorfs-mounter`。[部署与权限说明](../../docs/OPENEULER_AARCH64.md#8-初始化和-systemd-部署)
+
+以实际运行 DSH 的用户配置 provider 凭据，默认文件为 `~/.dsh/.credentials.yaml`。凭据在其他位置时，可用 `export DSH_CREDENTIALS_FILE=/secure/path/.credentials.yaml` 指定来源。子进程使用固定的 PATH 启动 DSH，请确认该路径中的 Node.js 也满足版本要求。如果 Node 只由 nvm 加到交互式终端的 PATH，可通过下列命令发现版本差异。[DSH 凭据配置](../../../docs/zh/user_guide/deepseek_harness_guide/integration.md#打包与部署)
+
+```bash
+env PATH="$HOME/.npm-global/bin:/usr/local/nodejs/bin:/opt/censorfs/bin:/usr/local/bin:/usr/bin:/bin" node --version
+```
+
+```bash
+bash CensorFs/scripts/deploy-explore.sh --from-source
+source CensorFs/censorfs-explore.env
+dsh --profile web
+```
+
+脚本打包并安装 `web` 主插件和 `headless` 事件插件。打开终端显示的网址，在会话中执行 `/censorfs-doctor`，确认 daemon、mounter 和 FUSE 可用，再执行 `/explore 2 在各自分支创建 plan.txt，写下不同的测试方案`。在竞技场查看文件变更，选择采用或放弃候选。以后在新终端启动时，先加载同一个环境文件。
 
 ## 打包与部署
 
-仓库根目录提供可重复的双插件打包和目标机部署入口。打包会生成主插件与 `event-exporter` 两个 tarball，并为每个包生成 SHA-256 文件；tarball 安装不会触发本地目录安装的 `link:` peer 依赖陷阱：
+分开打包和部署时，以下命令从 `CensorFs/` 目录执行。打包会生成主插件与 `event-exporter` 两个 tarball，并为每个包生成 SHA-256 文件；tarball 安装不会触发本地目录安装的 `link:` peer 依赖陷阱：
 
 ```bash
 # 在 Linux/openEuler 构建机执行
-scripts/package-explore.sh ./dist/explore
+bash scripts/package-explore.sh ./dist/explore
 
-# 在目标机执行；第二个参数可省略，默认使用仓库内 dist/explore
-DSH_CREDENTIALS_FILE=/secure/path/.credentials.yaml \\
-  scripts/deploy-explore.sh ./dist/explore
+# 在目标机执行，参数默认为组件目录下的 dist/explore
+DSH_CREDENTIALS_FILE=/secure/path/.credentials.yaml \
+  bash scripts/deploy-explore.sh ./dist/explore
 source ./censorfs-explore.env
 ```
 
-`deploy-explore.sh` 会安装 `dsh-jsonrpc-agent`、将主插件装入 `web` profile、将 `event-exporter` 装入 `headless` profile，并写出最小环境文件。它**不会**把 `DEEPSEEK_API_KEY` 写入文件；由于子进程可能经过 sudo `env_reset`，必须通过 `DSH_CREDENTIALS_FILE` 提供 dsh 官方 `.credentials.yaml`，缺失时部署直接失败。CensorFS 三个 Rust 二进制仍由 `scripts/install-censorfs-binaries.sh` 单独安装。
+`deploy-explore.sh` 会安装 `dsh-jsonrpc-agent`、将主插件装入 `web` profile、将 `event-exporter` 装入 `headless` profile，并写出最小环境文件。它**不会**把 `DEEPSEEK_API_KEY` 写入文件；由于子进程可能经过 sudo `env_reset`，子会话从 DSH 的 `.credentials.yaml` 加载凭据。CensorFS 本地程序可通过产品源码安装命令部署，也可通过 `scripts/install-censorfs-binaries.sh` 从已有组件归档安装。
 
 打包与部署完成后，先执行无模型的命令/文件检查，再按“验证”章节运行真实 `branch_explore`；真实 explore 会产生模型费用。
 
@@ -129,8 +140,8 @@ grep -c 'task-file\|taskFilePath' "$DSH_HOME/profiles/<profile>/node_modules/@ce
 | 2 | 适配器语法 | `sh -n integrations/deepseek-harness/bin/dsh-jsonrpc-agent` | 无输出 |
 | 3 | Rust 编译 | `cargo build --release --locked` | 成功 |
 | 4 | Rust 测试 | `TMPDIR=/var/tmp cargo test --locked`（backing 必须 XFS/ext4，/tmp tmpfs 会被拒） | 全绿（core_flow 20/20） |
-| 5 | 打包 | `scripts/package-explore.sh` | 两个 tarball + `.sha256` |
-| 6 | 部署冒烟 | `DSH_CREDENTIALS_FILE=… scripts/deploy-explore.sh` | web/headless 入口探针 `ENTRY_IMPORT_OK` |
+| 5 | 打包 | `bash scripts/package-explore.sh` | 两个 tarball + `.sha256` |
+| 6 | 部署冒烟 | `DSH_CREDENTIALS_FILE=… bash scripts/deploy-explore.sh` | web/headless 分别加载 Parallel Worlds 与 event-exporter |
 | 7 | 适配器冒烟 | `echo 'reply: OK' \| $DSH_CENSORFS_CHILD_COMMAND --model … --provider …` | 输出 `OK`、exit 0 |
 | 8 | 真机 explore（可选，花钱） | 见“验证”章节 | 排名返回、候选可查、发布走 CAS |
 
@@ -143,7 +154,7 @@ pnpm add file:/path/to/CensorFS/integrations/deepseek-harness
 pnpm install --auto-install-peers
 ```
 
-装完用入口探针确认可解析：`node -e "import(process.env.HOME + '/.dsh/profiles/<profile>/node_modules/@censorfs/deepseek-harness/src/index.js').then(() => console.log('ENTRY_IMPORT_OK'))"`。
+使用 `dsh --profile web --dump-config` 检查宿主合成的配置中是否包含 `censorfs-parallel-worlds`。
 
 ### 运行环境变量（参考）
 

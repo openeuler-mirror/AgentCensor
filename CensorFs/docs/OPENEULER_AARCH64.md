@@ -9,7 +9,7 @@
 | CPU 架构 | AArch64（包括鲲鹏） |
 | 操作系统 | openEuler 24.03 LTS |
 | Linux 内核 | 6.6、6.12；最低版本 6.6 |
-| Rust 工具链 | 1.82.0 |
+| Rust 工具链 | 1.96.0 |
 | 持久化文件系统 | 同一块本地 XFS 或 ext4 |
 | FUSE | 内核 FUSE 和 `/dev/fuse` |
 
@@ -64,7 +64,7 @@ test -c /dev/fuse
 
 ## 4. 一键构建
 
-在源码根目录执行：
+在完整的 AgentCensor 源码中进入 `CensorFs/` 后执行：
 
 ```bash
 bash scripts/build-openeuler-aarch64.sh --install-deps
@@ -81,7 +81,7 @@ bash scripts/build-openeuler-aarch64.sh
 | 选项 | 作用 |
 |---|---|
 | `--install-deps` | 使用 `dnf` 安装构建、运行和 smoke 测试依赖 |
-| `--with-tests` | release 构建前执行 workspace 全部测试 |
+| `--with-tests` | release 构建前执行 FS 各包的全部测试 |
 | `--offline` | Cargo 离线模式；要求 Rust 工具链和 Cargo 缓存已经准备完毕 |
 | `--help` | 显示帮助 |
 
@@ -118,11 +118,11 @@ sudo dnf install -y \
   tar gzip findutils util-linux fuse3 jq
 
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
-sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.82.0
+sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.96.0
 . "$HOME/.cargo/env"
 
-rustup toolchain install 1.82.0 --profile minimal
-cargo +1.82.0 build --workspace --release --locked
+rustup toolchain install 1.96.0 --profile minimal
+cargo +1.96.0 build -p 'censorfs*' --release --locked
 bash scripts/install-censorfs-links.sh "$PWD/target/release"
 ```
 
@@ -131,14 +131,14 @@ bash scripts/install-censorfs-links.sh "$PWD/target/release"
 ```bash
 mkdir -p /data/censorfs-test-tmp
 TMPDIR=/data/censorfs-test-tmp \
-  cargo +1.82.0 test --workspace --all-targets --locked
+  cargo +1.96.0 test -p 'censorfs*' --all-targets --locked
 ```
 
 ## 6. 离线构建
 
 `--offline` 不会下载 Rust 工具链或 crate。离线服务器必须预先具备：
 
-1. Rustup 与 Rust 1.82.0 AArch64 工具链；
+1. Rustup 与 Rust 1.96.0 AArch64 工具链；
 2. `Cargo.lock` 中所有依赖的 Cargo registry/cache；
 3. 第 2 节列出的 RPM 软件包；
 4. 完整源码，包括 `vendor/fuser`。
@@ -146,8 +146,8 @@ TMPDIR=/data/censorfs-test-tmp \
 联网的同版本 AArch64 构建机可先执行：
 
 ```bash
-rustup toolchain install 1.82.0 --profile minimal
-cargo +1.82.0 fetch --locked --target aarch64-unknown-linux-gnu
+rustup toolchain install 1.96.0 --profile minimal
+cargo +1.96.0 fetch --locked --target aarch64-unknown-linux-gnu
 ```
 
 将 Rust 工具链和 Cargo 缓存按组织的软件供应链流程同步到离线服务器后执行：
@@ -177,6 +177,8 @@ sudo bash scripts/install-censorfs-links.sh /usr/local/bin
 如果调度器直接调用 `censorfs-mounter`，请使用固定绝对路径，并通过 sudoers、systemd 或容器运行时只授予可信调度器所需权限。不要让普通 Agent 获得 `.censorfs` 的读写权限。
 
 ## 8. 初始化和 systemd 部署
+
+通过 AgentCensor 安装时，可直接按 [FS 本地服务](../README.md#本地服务) 用脚本完成初始化和启动。以下步骤用于手工部署。
 
 创建服务组和数据目录：
 

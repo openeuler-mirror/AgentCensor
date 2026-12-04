@@ -1,17 +1,29 @@
 # CensorGuard 0.5.0 DSH 插件指南
 
 本页负责把 `@censorguard/dsh` 安装到 DeepSeek Harness 的 profile，并在 Web 中使用。
-系统构建、daemon 安装与升级统一见 [构建指南](构建指南.md)。当前适配验证对象为 **DSH 0.1.5-rc.2**。
+系统构建、daemon 安装与升级统一见 [构建指南](构建指南.md)。当前适配版本为 **DSH 0.2.2-rc.1**。
+
+## 插件包与原生系统包
+
+| CensorGuard 目录中的位置 | 内容 | 用法 |
+| --- | --- | --- |
+| `plugins/dsh-censorguard/` | 插件源码和构建配置 | `make plugin` 从这里构建并打包 |
+| `dist/censorguard-dsh-0.5.0.tgz` | 已构建的 DSH 插件，含 JavaScript、Web 界面和 gRPC 定义 | 以日常使用 DSH 的用户执行 `dsh plugin --profile web add --ignore-scripts 包路径` |
+| `target/dist/Censorguard-0.5.0-<arch>.tar.gz` | `make package` 生成的原生系统包，含 daemon、ctl、gRPC 程序、BPF 对象、systemd unit 和示例配置 | 管理员按构建指南部署到目标 Linux 主机 |
+
+系统安装、内核 BPF 初始化、首次发布策略组以及授权用户访问运行目录由管理员处理。启动 DSH 时，插件通过本机 socket 让 Guard daemon 将当前进程纳入保护。`plugin add` 和 `./agentcensor dsh` 都按当前用户修改 DSH profile，安装 Guard 插件时使用 `--ignore-scripts` 跳过依赖的安装脚本。只有 `.tgz` 的主机还需先部署原生服务。[系统包部署](构建指南.md#展开查看细分步骤)
 
 ## 快速安装
 
-先按构建指南完成 `make setup`，确认 `sudo censorguardctl doctor` 全部通过。
-以下前三步在 **CensorGuard 仓库根目录**执行；DSH 仓库本身应已安装依赖且可以运行 Web。
+先按服务归属确认 `doctor` 全部通过，再准备 DSH 0.2.2-rc.1 和 pnpm。已有 `.tgz` 时直接用下面第 3 步的 `dsh plugin` 命令。[Guard 服务检查](../README.md#guard-服务与就绪检查) · [DSH 安装](../../README.md#dsh-setup)
 
 ### 1. 发布 DSH 策略组
 
+独立服务首次发布使用下面的命令。统一服务由 CensorPivot 安装流程发布该组：
+
 ```bash
-sudo censorguardctl policy apply --policy censorguard-dsh-default --file config/policy.dsh-default.yaml
+sudo /usr/bin/censorguardctl policy apply --policy censorguard-dsh-default \
+  --file /usr/share/doc/censorguard/policy.dsh-default.yaml
 ```
 
 策略组会持久保存。升级插件通常无需再次发布；重发会用文件内容更新该组，可能覆盖 Web 中的编辑。
@@ -20,30 +32,39 @@ sudo censorguardctl policy apply --policy censorguard-dsh-default --file config/
 
 ### 2. 给使用 DSH 的用户访问权限
 
-普通用户需要加入 `censorguard` 组。将下面 `alice` 换为实际使用 DSH 的用户名，加入后重新登录：
+独立服务下，普通用户需要加入 `censorguard` 组。将下面 `alice` 换为实际使用 DSH 的用户名，加入后重新登录：
 
 ```bash
 sudo usermod -aG censorguard alice
 ```
 
-以 root 运行 DSH 可跳过此步。插件安装应由实际使用 DSH 的用户执行，profile 存储在该用户目录下。
+统一实例使用其运行目录的授权组，默认是 `censorpivot`。以 root 运行 DSH 可跳过此步。插件安装应由实际使用 DSH 的用户执行，profile 存储在该用户目录下。
 
-### 3. 一键构建并安装插件
+<a id="3-一键构建并安装插件"></a>
+
+### 3. 构建并安装插件
+
+已有包时，将以下两个路径替换为实际值：
 
 ```bash
-make plugin-install DSH_REPO=/path/to/deepseek-harness
+/绝对路径/bin/dsh plugin --profile web add --ignore-scripts /绝对路径/censorguard-dsh-0.5.0.tgz
 ```
 
-命令自动构建并打包 0.5.0 插件、移除旧四包依赖、安装单包到当前用户的 `web` profile。
-默认使用 `~/deepseek-harness`，其他 profile 用 `DSH_PROFILE=名称`；自定义数据目录沿用 `DSH_HOME`。
-首次插件依赖尚未缓存时，先运行 `make deps`。此步骤无需 sudo。
+需要自行打包时，在 `CensorGuard/` 目录执行：
+
+```bash
+pnpm --dir plugins/dsh-censorguard install --frozen-lockfile
+make plugin
+dsh plugin --profile web add --ignore-scripts "$PWD/dist/censorguard-dsh-0.5.0.tgz"
+```
+
+首次安装后，DSH 会在该用户的 `web` profile 中保留插件。已有旧版拆分包的用户请先按[旧版本清理说明](#查看已安装插件与清理旧版本)移除旧包。
 
 ### 4. 检查配置并启动 Web
 
 ```bash
-node plugins/dsh-censorguard/bin/dump-config.mjs --dsh /path/to/deepseek-harness
-cd /path/to/deepseek-harness
-pnpm dsh --profile web
+node plugins/dsh-censorguard/bin/dump-config.mjs
+dsh --profile web
 ```
 
 配置检查应显示三个插件入口和八个依赖闸门全部通过。打开终端显示的 Web 地址，
@@ -58,11 +79,13 @@ pnpm dsh --profile web
 审计显示实际产生的事件，初始为空是正常情况。DSH 主进程及子孙都纳入保护，
 基线 `__base__` 与 `censorguard-dsh-default` 组共同生效。
 
+要验证一次拒绝，可在「安全策略」的当前规则列表中添加 `exec deny+audit /usr/bin/echo blocked` 并保存。让 Agent 用 Bash 执行 `/usr/bin/echo blocked`，然后在「安全拦截审计」确认 `DENY` 记录。体验结束后移除这条测试规则。
+
 ## 更新与停止
 
 | 更新内容 | 操作 | 是否需要重启 DSH |
 | --- | --- | --- |
-| 插件源码 / 0.5.0 插件包 | 再执行 `make plugin-install DSH_REPO=...` | 是，随后刷新浏览器 |
+| 插件源码 / 0.5.0 插件包 | 重新执行第 3 步 | 是，随后刷新浏览器 |
 | daemon / ctl / grpc / BPF / unit | 在 CensorGuard 根目录执行 `make setup` | 自动重新接入；关注 Web 保护状态 |
 | 基线或 daemon 配置 | 修改 `/etc/censorguard/base.yaml`，执行 `sudo censorguardd reload` | 自动重新接入 |
 | DSH 附加组规则 | Web 保存，或 `policy apply` 发布该组 | 立即应用 |
@@ -105,10 +128,10 @@ bash scripts/install-dsh-censorguard.sh /path/to/deepseek-harness web
 构建生成 `dist/censorguard-dsh-0.5.0.tgz`。安装器调用 DSH CLI，把安装包加入
 `${DSH_HOME:-~/.dsh}/profiles/web/`，不会把插件复制到上游源码树。
 
-已有安装包时，也可在 DSH 根目录手动执行：
+已有安装包时，可直接运行：
 
 ```bash
-pnpm dsh plugin --profile web add --ignore-scripts /path/to/CensorGuard/dist/censorguard-dsh-0.5.0.tgz
+dsh plugin --profile web add --ignore-scripts /path/to/CensorGuard/dist/censorguard-dsh-0.5.0.tgz
 ```
 
 旧版本四包迁移由一键安装器处理。手动迁移时，先移除已安装的
@@ -121,7 +144,7 @@ pnpm dsh plugin --profile web add --ignore-scripts /path/to/CensorGuard/dist/cen
 开发者也可以把源码目录加入 profile：
 
 ```bash
-pnpm dsh plugin --profile web add /path/to/CensorGuard/plugins/dsh-censorguard
+dsh plugin --profile web add /path/to/CensorGuard/plugins/dsh-censorguard
 ```
 
 这会使用指向源码目录的链接。此方式更新时执行 `make plugin`，再重启 DSH 并刷新浏览器。
@@ -219,10 +242,10 @@ Web 验收需要上游 Web 已构建、Playwright Chromium 和浏览器运行库
 开启全部放行审计后的空闲事件循环检查，以及 reload 后自动重新接入。
 测试只在临时会话中切换 DSH 权限模式，让命令到达 BPF 检查，不改变用户 profile。
 
-在 DSH 根目录卸载：
+以安装插件的用户执行卸载：
 
 ```bash
-pnpm dsh plugin --profile web remove @censorguard/dsh
+dsh plugin --profile web remove @censorguard/dsh
 ```
 
 随后重启 DSH，插件的补丁和 Web 扩展会移除。系统 daemon 及已发布组独立保留。
@@ -231,10 +254,10 @@ pnpm dsh plugin --profile web remove @censorguard/dsh
 
 ## 查看已安装插件与清理旧版本
 
-在 DSH 仓库目录执行，`--profile` 与启动时保持一致：
+使用启动 DSH 时的用户和 profile 执行：
 
 ```bash
-pnpm dsh plugin --profile web list --depth 0
+dsh plugin --profile web list --depth 0
 ```
 
 命令列出插件包名和实际版本。profile 位于 `${DSH_HOME:-$HOME/.dsh}/profiles/web/`，
@@ -246,7 +269,7 @@ pnpm dsh plugin --profile web list --depth 0
 `@censorguard/dsh-host`、`@censorguard/dsh-client`。从列表中找到实际安装的旧包后移除，例如：
 
 ```bash
-pnpm dsh plugin --profile web remove --ignore-scripts @censorguard/dsh-bundle
+dsh plugin --profile web remove --ignore-scripts @censorguard/dsh-bundle
 ```
 
 替换成实际旧包名，可一次传入多个包。保留新版 `@censorguard/dsh`，随后重启 DSH 并刷新浏览器。
@@ -261,7 +284,7 @@ pnpm dsh plugin --profile web remove --ignore-scripts @censorguard/dsh-bundle
 | 状态是 `degraded`，提示组不存在 | 用 root 发布 `censorguard-dsh-default`；插件后台会重试 |
 | `EACCES` 访问 dsh.sock | 用户是否属于 `censorguard`，加入组后是否重新登录 |
 | `ECONNREFUSED 127.0.0.1:50051` | `sudo censorguardctl doctor`；确认同版本 grpc 已安装及 spawn_grpc 已启用 |
-| 缺失 `lib/client.js` | 执行 `make plugin-install`，完整重建并安装插件 |
+| 缺失 `lib/client.js` | 重新执行快速安装第 3 步，构建并安装插件 |
 | Web 保存失败或版本冲突 | 使用 loopback 地址；重新读取组；检查 daemon 与 grpc 是否同版本 |
 | 审计为空 | 确认 protected，再产生受控进程的文件/执行/网络事件；核对 daemon 审计开关与规则 |
 | 对话操作没有出现 DENY | 看轨迹中的真实工具结果：若 DSH 权限/沙箱在执行前拒绝，操作未到内核；若命令成功，核对实际域绑定组和目标规则；若 EPERM 且 ctl 有 DENY，则检查插件与 grpc 更新及页面过滤 |

@@ -8,7 +8,7 @@ CensorPrivacy 是 AgentCensor 的模型数据隐私组件。它在本地检测�
 
 产品名统一为 **CensorPrivacy**，命令与发行包使用 **`censorprivacy`**。网关、运维、私密计算、MCP 和客户端隔离功能均通过同一个命令的子命令使用；源码目录仍为 `AgentCensor/CensorPrivate/`。
 
-[使用完整包](#使用完整包) · [开始使用](#开始使用) · [Agent 接入](#agent-接入) · [日常管理](#日常管理) · [从源码构建](#从源码构建) · [完整文档](docs/README.md)
+刚克隆仓库，请从[统一源码安装](../README.md#源码安装)开始，安装器会准备 ONNX 模型和运行库。已有 standalone 归档可直接[使用完整包](#使用完整包)。
 
 ## 使用完整包
 
@@ -25,6 +25,14 @@ cd censorprivacy-0.3.2-linux-x86_64-standalone
 后续命令均在解压后的包目录执行。获取方式、包内自检与版本兼容性见 [二进制包说明](docs/binary-distribution.md)。需要自行编译时，转到 [从源码构建](#从源码构建)。
 
 ## 开始使用
+
+以下示例在完整包目录执行。通过 AgentCensor 根目录的 `bash agentcensor install --privacy` 安装后，用 `/usr/local/bin/censorprivacy` 代替 `./censorprivacy`，也可直接打开本地检测台：
+
+```bash
+/usr/local/bin/censorprivacy web --config /usr/local/share/censorprivacy/config.yaml
+```
+
+模型和运行库已安装到 `/usr/local`。路径核对和手工导出见[统一安装后的模型位置](docs/build-and-deploy.md#统一安装后的模型位置)。
 
 ### 1. 初始化模型连接
 
@@ -44,9 +52,10 @@ cd censorprivacy-0.3.2-linux-x86_64-standalone
 | --- | --- |
 | 完整包 | `share/censorprivacy/config.yaml` |
 | 源码目录 | `config.yaml` |
+| AgentCensor 统一源码安装 | `/usr/local/share/censorprivacy/config.yaml` |
 | 默认用户安装 | `~/.local/share/censorprivacy/config.yaml` |
 
-在 `custom` 中补充业务词典、正则和秘密；`detection.categories` 选择检测类别，随附配置为 `all`，省略、`null` 或 `[]` 表示关闭按类别检测。`ner` 管理线程、设备、batch 与每窗口超时，`server.ttl_seconds` 设置运行有效期。字段说明、优先级与 Kubernetes 挂载见 [统一配置](docs/configuration.md)。
+在 `custom` 中补充业务词典、正则和秘密。`detection.categories` 选择检测类别，源码示例已列出启用项，省略、`null` 或 `[]` 表示关闭按类别检测。`ner` 管理线程、设备、batch 与每窗口超时，`server.ttl_seconds` 设置运行有效期。字段说明、优先级与 Kubernetes 挂载见 [统一配置](docs/configuration.md)。
 
 ### 3. 启动网关
 
@@ -65,13 +74,22 @@ cd censorprivacy-0.3.2-linux-x86_64-standalone
 
 ### DeepSeek Harness
 
-兼容性验证基线为 **DSH `0.2.2-rc.1`**（源码标签 `dsh-v0.2.2-rc.1`）。按 [该版本官方说明](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.1/README.zh.md#run-from-source) 安装或构建，再启动聊天页面；`censorprivacy` 不限制 DSH 版本。该版需要 Node >=24.9.0，支持官方 npm 包和源码构建。准备步骤见 [使用手册](docs/usage.md#32-deepseek-harness浏览器聊天)。
+按[产品 README 的 DSH 安装步骤](../README.md#dsh-setup)准备 Node ≥24.9 和 DSH `0.2.2-rc.1`。通过 AgentCensor 安装后，以运行 DSH 的用户执行以下命令。已有可用网关时从 `check` 开始：
 
 ```bash
-./censorprivacy dsh web --dsh-path /path/to/deepseek-harness
+/usr/local/bin/censorprivacy init --upstream https://api.deepseek.com --model-id deepseek-flash
+/usr/local/bin/censorprivacy start
+/usr/local/bin/censorprivacy check
+/usr/local/bin/censorprivacy dsh web
 ```
 
-打开终端打印的**带 token 的完整网址**，默认端口为 `3080`，选择工作目录后即可聊天。默认同时开放 DSH 自带工具和私密工具；添加 `--disable_tool` 可关闭 DSH 自带工具，仅保留私密工具。
+使用完整包时，在包目录使用相同的子命令：
+
+```bash
+./censorprivacy dsh web
+```
+
+打开终端打印的**带 token 的完整网址**，默认端口为 `3080`，选择工作目录后即可聊天。启动器会准备独立的 `censorprivacy-web` profile，并复用网关的模型和凭据。默认同时开放 DSH 自带工具和私密工具；添加 `--disable_tool` 可关闭 DSH 自带工具，仅保留私密工具。
 
 顶栏“轨迹”之后的“隐私”可查看当前会话的系统提示、用户输入和工具上下文，逐次对照原文与实际发往模型的遮蔽文本。支持自动同步、历史请求切换和窄屏显示；使用 gateway 模式。独立插件构建与打包见 [插件说明](plugins/dsh-censorprivacy/README.md)。
 
@@ -114,24 +132,65 @@ Agent 使用本机 gateway token，provider Key 由网关持有。Responses/Mess
 
 ## 从源码构建
 
-源码构建需要 Linux、[Rust ≥1.85](https://www.rust-lang.org/tools/install) 和 C 链接器。先安装 Rust 工具链，再下载并编译：
+从 AgentCensor 仓库根目录执行 `./agentcensor install --privacy` 即可安装本组件。仅编译可用 `./agentcensor build --privacy`。统一构建的程序位于仓库根目录的 `target/release/`。下文从组件目录手工构建时，程序位于组件自己的 `target/release/`。[统一安装说明](../README.md#源码安装)
+
+以下从已克隆的仓库根目录开始，在同一个 Bash 终端执行。准备 Linux、[Rust 1.96.0 与 Cargo](https://www.rust-lang.org/tools/install)，以及可访问系统包源、crates.io、PyPI、PyTorch CPU wheel 源和 Hugging Face 的网络。下列 CPU 导出流程的仓库验收环境为 Linux x86_64、Python 3.11。Python 需带 `venv` 和 pip（Debian/Ubuntu 可安装对应版本的 `python3-venv`）。
 
 ```bash
-git clone https://gitcode.com/coco12373/AgentCensor.git
-cd AgentCensor/CensorPrivate
+cd CensorPrivate
 ./censorprivacy deps
 cargo build --locked --release --bins
 ```
 
-`deps` 按系统选择 apt/dnf 安装依赖，可能使用 sudo；`--dry-run` 只预览。源码运行本机演示另需 Node 22.19+（22.x）或 ≥24；DSH 0.2.2-rc.1 需要 Node ≥24.9。
+`deps` 通过 apt/dnf 安装 C 编译器、make、pkg-config、curl、jq、openssl 和 util-linux 等系统包，可能使用 sudo。可用 `./censorprivacy deps --dry-run` 预览。Node 仅用于后面的 Agent 接入或 `demo`（22.19+ 的 22.x 或 ≥24）。
 
-**编译完成后还需准备模型与 ONNX Runtime。** 按 [模型下载与 ONNX 导出步骤](docs/build-and-deploy.md#4-准备检测资源) 准备资源，在根目录 `config.yaml` 的 `ner.model_dir`、`ner.ort_library` 中填写实际路径，然后校验：
+### 下载 bert4ner-base-chinese 并导出 ONNX
+
+仅执行 Cargo 构建时，需要手工准备模型。以下命令从 `CensorPrivate/` 开始，先建立导出环境，再下载固定版本的中文 NER 权重和分词文件：
 
 ```bash
-./target/release/censorprivacy config-check --config ./config.yaml
+python3 --version  # 需要 3.11 或更高，且固定依赖有对应平台的 wheel
+python3 -m venv .venv-model
+.venv-model/bin/python -m pip install 'torch==2.14.1' --index-url https://download.pytorch.org/whl/cpu
+.venv-model/bin/python -m pip install -r scripts/model/requirements.txt
+source_model="$PWD/.artifacts/model-source/bert4ner-base-chinese"
+HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}" .venv-model/bin/hf download shibing624/bert4ner-base-chinese \
+  config.json tokenizer_config.json special_tokens_map.json vocab.txt model.safetensors \
+  --revision 5d660ed2aa9da482bf2d99c6bc8cf2ce66758f6a \
+  --local-dir "$source_model"
 ```
 
-`config-check` 检查配置字段，模型和运行库在启动时验证。已有可信 ONNX 包可直接使用；只有从原始权重导出 ONNX 时需要 Python。
+先比对源文件 SHA-256，再离线导出。脚本会逐窗口比较 PyTorch 与 ONNX 的标签和数值误差：
+
+```bash
+export CP_DETECTOR_MODEL_DIR="$PWD/models/bert4ner-base-chinese"
+.venv-model/bin/python scripts/model/export.py --source "$source_model" --check-source && \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 .venv-model/bin/python scripts/model/export.py \
+    --source "$source_model" --output "$CP_DETECTOR_MODEL_DIR"
+jq . "$CP_DETECTOR_MODEL_DIR/export-validation.json"
+```
+
+成功时报告中 `token_labels_identical` 为 `true`，同目录有 `model.onnx`、`tokenizer.json`、`config.json` 和 `manifest.json`。已有完整可信 ONNX 包时，可直接将 `CP_DETECTOR_MODEL_DIR` 指向其目录。导出器的依赖和校验标准见[模型工具说明](scripts/model/README.md)。
+
+### 配置运行库并验证一次检测
+
+Rust 进程还需要本机架构的 ONNX Runtime 原生库。开发机可复用上一步 wheel 中的 CPU 库：
+
+```bash
+export CP_DETECTOR_ORT_LIBRARY="$(find -H "$PWD/.venv-model"/lib* \
+  -type f -path '*/onnxruntime/capi/libonnxruntime.so*' -print -quit)"
+test -f "$CP_DETECTOR_ORT_LIBRARY" && ./censorprivacy doctor
+printf 'model_dir: %s\nort_library: %s\n' "$CP_DETECTOR_MODEL_DIR" "$CP_DETECTOR_ORT_LIBRARY"
+```
+
+将打印出的两个绝对路径分别填入 `config.yaml` 的 `ner.model_dir`、`ner.ort_library`。YAML 中的值优先于这两个环境变量。若使用自己的 ORT 安装，直接填写实际的 `libonnxruntime.so` 或带版本号的库文件路径即可。保留被引用的原生库和模型目录。普通用户还需把源码 YAML 中指向 `/root/.config/censorprivacy/managed/` 的凭据、运行状态和会话路径改到自己用户的配置目录，填写实际绝对路径。
+
+```bash
+./censorprivacy config-check --config ./config.yaml
+./censorprivacy web --config ./config.yaml
+```
+
+`config-check` 验证配置，`web` 实际加载模型。在 `http://127.0.0.1:8766/` 输入“张三在清华大学工作。”，查看实体标注和遮蔽结果。这一步无需云端 Key。按 Ctrl+C 关闭检测台。需要代理真实模型请求时，接着执行[开始使用](#开始使用)中的 `init → start → check`，用完执行 `./censorprivacy stop`。
 
 ### 安装到当前用户目录
 
@@ -162,7 +221,7 @@ cargo build --locked --release --bins
 bash scripts/test/run-all.sh
 ```
 
-修改检测器时，另行配置 ONNX/ORT 后执行 `bash scripts/test/detector.sh --integration`。安装、打包、浏览器及环境相关测试的条件与参数见 [脚本速查](docs/scripts.md)；已执行的测试范围见 [验收记录](docs/validation.md)。
+修改检测器时，配置 ONNX/ORT 后执行 `bash scripts/test/detector.sh --integration`。安装、打包、浏览器及环境相关测试的条件与参数见 [脚本速查](docs/scripts.md)。
 
 ## 文档导航
 

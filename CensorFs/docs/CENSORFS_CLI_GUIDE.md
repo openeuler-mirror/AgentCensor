@@ -19,7 +19,7 @@ censorfs-ls --branch main /
 | 存储目录 | `/data/censorfs-demo/.censorfs` | 保存版本、对象、分支、Ticket、Journal 等 |
 | 控制 Socket | `/data/censorfs-demo/control.sock` | CLI 与 daemon 之间的 Unix Socket |
 
-正确顺序是：准备导入目录、初始化实例、启动 daemon、运行在线命令。
+先准备导入目录，再初始化实例、启动 daemon 并运行在线命令。通过 AgentCensor 统一安装时，示例首行可使用 `export PATH="/usr/local/bin:$PATH"`。
 
 ```bash
 export PATH="$PWD/target/release:$PATH"
@@ -294,6 +294,26 @@ censorfs-abort TICKET
 ```
 
 它会 Abort Ticket 和关联的高层 Tx。Branch Head 与稳定内容不变；该 Ticket 之后不能再 write 或 commit。
+
+### 回滚一个演示分支
+
+沿用已提交的 `agent-a` 分支、临时 daemon 和 `CENSORFS_SOCKET`。以下命令将 `agent-a` 恢复到 `main` 的初始内容。准备 `jq` 和统一安装的 `censorfsctl`：
+
+```bash
+ctl=/usr/libexec/censorfs/censorfsctl
+base=$("$ctl" --socket "$CENSORFS_SOCKET" branch-head main | jq -er .generation_id)
+head=$("$ctl" --socket "$CENSORFS_SOCKET" branch-head agent-a)
+current=$(jq -er .generation_id <<<"$head")
+seq=$(jq -er .head_seq <<<"$head")
+tx=$("$ctl" --socket "$CENSORFS_SOCKET" begin-tx | jq -er .tx_id)
+candidate=$("$ctl" --socket "$CENSORFS_SOCKET" rollback "$tx" agent-a "$base" "$current" "$seq" | jq -er .candidate.candidate_id)
+"$ctl" --socket "$CENSORFS_SOCKET" publish "$candidate" "$current" "$seq" "rollback-$tx"
+"$ctl" --socket "$CENSORFS_SOCKET" close-tx "$tx"
+censorfs-cat --branch agent-a /hello.txt
+censorfs-head agent-a
+```
+
+`hello.txt` 应恢复为 `hello from base`，`agent-a` 的 Head 指向一个新的 Rollback Generation。发布时若返回 `HeadChanged`，先核对该分支的新版本再决定是否重新准备回滚。
 
 ## 9. 三方 Merge
 

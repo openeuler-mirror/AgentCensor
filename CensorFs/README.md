@@ -9,7 +9,7 @@
   · <code>openEuler 24.03</code>
   · <code>Linux 6.6 / 6.12</code>
   · <code>AArch64 / 鲲鹏</code>
-  · <code>Rust 1.82</code>
+  · <code>Rust 1.96</code>
 </p>
 
 <p>
@@ -120,18 +120,18 @@ v0.1 尚不支持 symlink、hardlink、xattr、ACL、设备节点、FIFO、socke
 - **备份、复制与灾备**：一致性快照、增量导出/导入、远端 Object 复制、恢复点验证和跨机器灾难恢复。
 - **在线升级**：带回滚保护的磁盘格式迁移、daemon 升级和 FUSE Session 生命周期治理。
 - **更完整的 Linux 语义**：在安全模型明确后按需支持 xattr、ACL、受控 symlink/hardlink、配额和更完整的 mmap 语义。
-- **多架构交付**：在保持磁盘格式兼容的前提下增加 x86-64 构建、发行包、兼容性矩阵和持续集成。
+- **多架构交付**：在已有 x86_64/AArch64 编译入口的基础上补齐各架构真机挂载、故障恢复验收和发行矩阵。
 
 ## 支持平台
 
-正式构建目标如下：
+源码提供 x86_64 和 AArch64 Linux 构建入口。历史目标平台为 openEuler 24.03 AArch64；交叉编译和用户态模拟运行不等同于目标机 FUSE 验收。完整数据面要求如下：
 
 | 项目 | 要求 |
 |---|---|
-| 服务器 | 鲲鹏或其他 AArch64 服务器 |
+| 服务器 | x86_64 或 AArch64（含鲲鹏）；每种架构需分别构建与验收 |
 | 操作系统 | openEuler 24.03 LTS |
 | 内核 | Linux 6.6 或 6.12；最低要求为 6.6 |
-| Rust | 1.82.0，由 `rust-toolchain.toml` 固定 |
+| Rust | 1.96.0，由仓库根目录的 `rust-toolchain.toml` 固定 |
 | 持久化目录 | 同一块本地 XFS 或 ext4 |
 | FUSE 数据面 | 内核 FUSE、`/dev/fuse`、`fuse3` 用户态工具 |
 
@@ -139,9 +139,12 @@ NFS、CIFS、OverlayFS、tmpfs 和 FUSE 文件系统不能作为生产持久化�
 
 ## 一键构建
 
-在 openEuler 24.03 AArch64 服务器的源码根目录执行：
+从 AgentCensor 仓库根目录执行 `./agentcensor install --fs` 即可安装本组件。仅编译可用 `./agentcensor build --fs`。统一构建的程序位于仓库根目录的 `target/release/`。下文从组件目录手工构建时，程序位于组件自己的 `target/release/`。[统一安装说明](../README.md#源码安装)
+
+从刚克隆的 AgentCensor 仓库根目录进入组件。openEuler 24.03 AArch64 主机需有 Bash、Git、dnf、sudo 权限，以及访问系统包源、rustup 和 Cargo 依赖源的网络。以开发用户执行：
 
 ```bash
+cd CensorFs
 bash scripts/build-openeuler-aarch64.sh --install-deps
 ```
 
@@ -149,8 +152,8 @@ bash scripts/build-openeuler-aarch64.sh --install-deps
 
 1. 检查 AArch64、openEuler 和 Linux 6.6 以上内核；
 2. 使用 `dnf` 安装 GCC、构建工具、FUSE、`jq` 等依赖；
-3. 安装并固定 Rust 1.82.0；
-4. 使用 `Cargo.lock` 执行 release 构建；
+3. 安装并固定 Rust 1.96.0；
+4. 使用仓库根目录的 `Cargo.lock` 执行 release 构建；
 5. 在 `target/release` 中为全部 `censorfs-*` 命令创建指向同一个 `censorfs` 二进制的符号链接。
 
 构建产物位于 `target/release/`：
@@ -175,13 +178,46 @@ CENSORFS_TEST_TMPDIR=/data/censorfs-test-tmp \
 
 完整依赖说明、离线构建和部署检查见 [openEuler 鲲鹏构建与部署](docs/OPENEULER_AARCH64.md)。
 
+在 x86_64 Linux 开发机上试用下方命令行示例，可在 `CensorFs/` 中手工进行本机编译。先准备 GCC、make、binutils、util-linux 及 [rustup](https://www.rust-lang.org/tools/install)，然后执行：
+
+```bash
+rustup toolchain install 1.96.0 --profile minimal
+cargo +1.96.0 build -p 'censorfs*' --release --locked
+bash scripts/install-censorfs-links.sh "$PWD/target/release"
+```
+
+两条构建路线均在 `target/release/` 生成程序和快速开始所用的命令链接。DSH 是可选的 Agent 接入方式，宿主和插件安装见[产品 README](../README.md#dsh-setup)。
+
+## 本地服务
+
+从 AgentCensor 仓库根目录执行。确保 `/var/lib/censorfs` 位于本地 ext4 或 XFS，再安装并启动服务：
+
+```bash
+bash agentcensor install --fs
+sudo bash CensorFs/scripts/start-local.sh
+```
+
+首次启动默认创建空的 `main` 分支。要以已有目录作为初始内容，将第二条命令改为 `sudo bash CensorFs/scripts/start-local.sh /path/to/workspace`。脚本输出实例信息后即可使用。再次启动时省略导入目录，即可复用原实例。
+
+系统服务使用 `/run/censorfs/control.sock`。使用 `censorfs` 命令访问此服务时，显式指定该路径：
+
+```bash
+sudo /usr/local/bin/censorfs --socket /run/censorfs/control.sock info
+```
+
+需要开机启动时运行 `sudo systemctl enable censorfsd`，停止服务可用 `sudo systemctl stop censorfsd`。存储路径、控制套接字和用户权限见 [systemd 部署说明](docs/OPENEULER_AARCH64.md#8-初始化和-systemd-部署)。
+
 ## 快速开始
 
-下面的例子只使用可读命令集，不创建 FUSE 挂载。请把 `/data/censorfs-demo` 放在本地 XFS 或 ext4 文件系统上。
+通过产品安装脚本安装后，从 AgentCensor 根目录运行 `bash CensorFs/scripts/demo-two-branch-isolation.sh` 即可体验分支隔离。演示使用临时实例，结束时输出 `PASS` 和测试目录。
+
+要逐条操作，请进入 `CensorFs/`。选择一个当前用户可写的本地 ext4/XFS 目录。下面以 `/var/tmp` 为例，先用 `findmnt` 查看类型，若为 tmpfs、overlay 等，先将 `demo_parent` 改为合适的数据盘目录。每次运行创建独立实例。
 
 ```bash
 export PATH="$PWD/target/release:$PATH"
-export CENSORFS_DEMO_ROOT=/data/censorfs-demo
+demo_parent=/var/tmp
+findmnt -no FSTYPE -T "$demo_parent"
+export CENSORFS_DEMO_ROOT="$(mktemp -d "$demo_parent/censorfs-demo.XXXXXX")"
 export CENSORFS_STORAGE_ROOT="$CENSORFS_DEMO_ROOT/.censorfs"
 export CENSORFS_SOCKET="$CENSORFS_DEMO_ROOT/control.sock"
 
@@ -204,9 +240,10 @@ censorfs-write --ticket "$ticket" /hello.txt --text 'hello from agent-a'
 censorfs-cat --ticket "$ticket" /hello.txt
 censorfs-commit "$ticket" --message 'agent-a result'
 censorfs-head agent-a
+censorfs-cat --branch main /hello.txt
 ```
 
-`censorfs info` 依赖正在运行的 daemon。如果出现 `IoError: No such file or directory`，首先检查 `CENSORFS_SOCKET` 是否与 daemon 使用的路径一致，以及该 Socket 是否存在。完整启动顺序和每个命令的例子见 [CensorFS 命令使用手册](docs/CENSORFS_CLI_GUIDE.md)。
+Ticket 中应读到 `hello from agent-a`，提交后 `agent-a` 有新的 Head，最后从 `main` 仍读到 `hello from base`。保持该实例运行即可继续[回滚演示分支](docs/CENSORFS_CLI_GUIDE.md#回滚一个演示分支)。如果 `censorfs-info` 报 `IoError: No such file or directory`，检查 `$CENSORFS_DEMO_ROOT/daemon.log` 和 `$CENSORFS_SOCKET`。完整命令见 [CensorFS 命令使用手册](docs/CENSORFS_CLI_GUIDE.md)。
 
 测试结束后停止这个示例 daemon：
 
@@ -263,7 +300,7 @@ wait "$CENSORFS_DAEMON_PID" 2>/dev/null || true
 ```bash
 mkdir -p /data/censorfs-test-tmp
 TMPDIR=/data/censorfs-test-tmp \
-  cargo +1.82.0 test --workspace --all-targets --locked
+  cargo +1.96.0 test -p 'censorfs*' --all-targets --locked
 ```
 
 真实 FUSE 和 Mount Namespace smoke 测试需要 root、`/dev/fuse`、`jq`，并要求测试父目录位于本地 XFS/ext4：

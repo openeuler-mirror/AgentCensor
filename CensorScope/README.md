@@ -7,7 +7,7 @@ daemon 负责采集和数据库写入，其它程序通过文档化的只读视�
 ## 特性
 
 - **采集等级（--level）**：能力集合按等级 L1/L2/L3 选择，默认 L1；等级通过启动参数设置。
-- **TLS 明文被动采集**：运行时 uprobe 捕获 HTTPS 明文并按块落库（`payload_segments`），支持丢失审计重建；保留预算可配置。
+- **TLS 明文被动采集**：运行时 uprobe 捕获 HTTPS 明文并按块落库（`payload_segments`），支持丢失审计重建；磁盘保留与容量需由部署者管理。
 - **Tool Call 级调用归因(需插件配合)**：从进程环境识别会话与工具调用，事件可精确归属到会话/调用。
 - **dsh 集成**：仓库自带三个 dsh 插件（host / ui / agentcensor-session-proxy），一条脚本安装。
 - **只读数据面**：SQLite `*_read` 视图与 `censorscopectl export` 支持查询和导出已落库数据。
@@ -37,28 +37,57 @@ scripts/             # install-censorscope.sh（dsh 插件安装）
 
 ## 快速开始
 
-依赖：Linux、Rust 1.90+、clang/libbpf（构建 eBPF）；eBPF 采集需要 root 与 BTF，daemon 在受限环境下使用进程树快照。
+从 AgentCensor 仓库根目录执行 `./agentcensor install --scope` 即可安装本组件。仅编译可用 `./agentcensor build --scope`。统一构建的程序位于仓库根目录的 `target/release/`。下文从组件目录手工构建时，程序位于组件自己的 `target/release/`。[统一安装说明](../README.md#源码安装)
+
+从完整的 AgentCensor 仓库根目录开始。构建会引用同仓库的 `contracts/agentcensor-events`。使用 x86_64 或 AArch64 Linux，准备 [Rust 与 Cargo](https://www.rust-lang.org/tools/install)、支持 BPF target 的 clang、C 编译器、make、pkg-config 和 libbpf/libelf/zlib 开发包。首次 Cargo 构建需要联网。下面以 openEuler 为例：
 
 ```bash
-# 构建
-cargo build --release -p daemon -p ctl
-
-# 生成默认 operator 配置（首次）
-sudo ./target/release/censorscoped init
-
-# 启动 daemon（前台调试用 run；后台用 start）
-sudo ./target/release/censorscoped start                 # 默认等级 L1
-sudo ./target/release/censorscoped start --level L3      # 指定等级（run/start/restart 可用）
-
-# 开始观测
-./target/release/censorscopectl track-add --root-pid xxxx
-
-# 状态与控制
-./target/release/censorscopectl doctor
-./target/release/censorscopectl trace-list
-./target/release/censorscopectl --json export --out-path trace.json
-sudo ./target/release/censorscoped stop
+sudo dnf install gcc make clang pkgconf-pkg-config libbpf-devel elfutils-libelf-devel zlib-devel jq
+cd CensorScope
+rustup toolchain install 1.96.0 --profile minimal
+cargo build --release --locked -p daemon -p ctl
 ```
+
+### 启动并跟踪一次文件读取
+
+本地跟踪使用 daemon 和 CLI。要在浏览器中关联 DSH 工具调用，请完成本节后再安装 [DSH 插件](#dsh-集成)。
+
+通过 AgentCensor 安装后，在同一 Bash 终端执行：
+
+```bash
+sudo /usr/local/bin/censorscoped init
+sudo /usr/local/bin/censorscoped status
+```
+
+`init` 会保留已有的 `/etc/censorscope/censorscoped.conf`。状态为 `stopped` 时，运行 `sudo /usr/local/bin/censorscoped start`（默认 L1，后台运行）。状态为 `running` 或 `start` 提示 `already running pid=...` 时，直接检查现有实例。若显示 `stale` 或连接失败，先核对日志与配置。[Scope 故障排查](../docs/zh/user_guide/deployment_guide/deployment.md#5-状态检查和停止)
+
+确认 `storage_ready=true` 后再执行 `track-add`。`doctor` 属于客户端 `censorscopectl`。使用绝对路径可避开 `/usr/bin` 或 `/usr/sbin` 中残留的版本；手工构建时，将程序路径改为实际构建的两个文件。完整 eBPF 事件需要管理员权限、内核 BTF 和可用的 tracefs。`doctor` 的 `collectors` 会列出实际采集器。
+
+```bash
+ctl=/usr/local/bin/censorscopectl
+sudo "$ctl" doctor
+sudo "$ctl" track-add --root-pid "$$" --name first-run
+sudo "$ctl" trace-list
+```
+
+若 `doctor` 列出 `ebpf`，但 `track-add` 报 `load_bpf`，请查看返回的内核 verifier 日志。若要先验证进程快照，可在自己的测试实例配置中将 `[ebpf]` 下的 `enabled` 改为 `"false"`，运行 `sudo /usr/local/bin/censorscoped restart`，再重试 `doctor`、`track-add` 和 `trace-list`。预期看到 `collectors=procfs storage_ready=true` 和当前 shell 的 trace。重新测试内核事件时恢复 `"auto"` 并重启。
+
+确认 `storage_ready=true`，列表中出现当前 shell 的 PID 和 `first-run` 后，执行带会话标记的子进程。默认 snapshot 导出需要 trace ID、session ID 和输出路径：
+
+```bash
+trace_id=$(sudo "$ctl" --json trace-list | jq -er --argjson pid "$$" '.traces[] | select(.root_pid == $pid and .display_name == "first-run") | .trace_id')
+CENSORSCOPE_SESSION_ID=first-read /usr/bin/cat /etc/os-release >/dev/null
+sudo "$ctl" export --trace-id "$trace_id" --session-id first-read --out-path "$PWD/trace.json"
+jq '.events | length' trace.json
+```
+
+启用 eBPF 时可在 `trace.json` 中查看该会话的事件。若刚执行完返回空列表，等待写入 SQLite 后重试导出。仅有进程快照时，以 `trace-list` 验证跟踪，文件读取需在支持 eBPF 的主机验收。结束时运行：
+
+```bash
+sudo "$ctl" track-remove --trace-id "$trace_id"
+```
+
+继续体验 DSH 时保持 daemon 运行。只体验本地跟踪时，可运行 `sudo /usr/local/bin/censorscoped stop` 停止为这次体验启动的实例。
 
 与 CensorGuard 同时运行时，`censorscoped` 在 Guard 受管进程树外启动，以获得 eBPF 采集权限。
 Guard 的管控规则对受管树内的 `bpf()` 和跨进程 ptrace 操作同样适用于 root 与 `censorguard` 组用户。
@@ -81,7 +110,7 @@ Scope daemon 负责解析目标并校验 socket peer 的 UID、namespace 和授�
 默认 operator 配置：`/etc/censorscope/censorscoped.conf`（`censorscoped init` 生成），TOML 段：
 
 - `[daemon]` 路径/容量/超时；`[storage]` SQLite 路径；
-- `[ebpf]` map/ring/TLS 相关；`[payload]` 负载保留预算；`[writer]` 落盘批处理
+- `[ebpf]` map/ring/TLS 相关；`[payload]` 旧配置兼容段（原有两个限额已弃用并忽略）；`[writer]` 落盘批处理
 - `[profile]` 名称标签（运行能力由 `--level` 决定）
 
 ## 会话与调用归因
@@ -94,6 +123,8 @@ Scope daemon 负责解析目标并校验 socket peer 的 UID、namespace 和授�
 缺少环境变量的事件按调用 span 时间窗做唯一回补；存在多个候选时保留原始归因状态。
 
 ## dsh 集成
+
+完成本机服务准备后，使用发布的 `censorscope-dsh-*.tgz`，从 AgentCensor 根目录运行 `./agentcensor dsh dist/dsh --scope`。这个分发包包含下面三个部分，`web` 和 `headless` 都安装同一个包，Web 启用会话代理及轨迹界面。[统一安装与四个插件包](../README.md#quick-start)
 
 三个插件均为 dsh profile 级安装，详见 [`plugins/README.md`](plugins/README.md)：
 
@@ -108,25 +139,29 @@ Scope daemon 负责解析目标并校验 socket peer 的 UID、namespace 和授�
 宿主同步根会话和子代理会话事件，浏览器通过 CensorScope 轨迹页查看工具调用及观测数据。
 `censorscope-ui` 的 profile patch 将轨迹入口切换为 CensorScope 页面。
 
-安装（插件变更需重新打包安装，脚本按版本号刷新）：
+保持 Scope daemon 运行，以使用 DSH 的用户执行 `/usr/local/bin/censorscopectl doctor`，确认能连接 daemon。已有 `.tgz` 时按 [README 的插件安装命令](../README.md#在-dsh-web-中使用组件) 加入 `web` 和 `headless`。需要从当前源码打包并安装时，在 AgentCensor 仓库根目录执行：
 
 ```bash
-export DSH_HOME=<你的 dsh home>   # dsh 配置目录，通常为 ~/.dsh
-./scripts/install-censorscope.sh all    # 安装 host、ui 和 proxy；host 模式安装 host 和 proxy
+bash CensorScope/scripts/install-censorscope.sh all
+dsh plugin --profile web list --depth 0
+dsh plugin --profile headless list --depth 0
+CENSORSCOPE_CTL=/usr/local/bin/censorscopectl dsh --profile web
 ```
+
+`web` 应列出 `censorscope-host`、`censorscope-ui` 和 `agentcensor-session-proxy`，`headless` 应列出 `censorscope-host`。用终端打印的完整网址打开 Web，选一个测试工作区并发起一次实际工具调用，再在「轨迹」查看。手工构建时，将 `CENSORSCOPE_CTL` 指向实际构建的客户端。使用自定义运行目录时，DSH 用户需要有目录和 socket 的访问权限。[DSH 凭据与接入检查](../docs/zh/user_guide/deepseek_harness_guide/integration.md)
 
 ## 数据访问
 
 daemon 独占 SQLite 写入；读取两条路径：
 
 - **只读 SQL 视图**：`events_read`、`sessions_read`、`semantic_actions_read`、`semantic_action_links_read`、`semantic_action_evidence_read`、`semantic_contents_read`
-- **导出命令**：`censorscopectl export --trace-id <id> [--session-id ..] [--call-id ..] [--full] [--out-path ..]`（`--full` 含 payload 十六进制；默认 lite）
+- **会话快照导出**：`censorscopectl export --trace-id ID --session-id SESSION --out-path FILE`。可加 `--call-id` 筛选调用，`--full` 包含 payload 十六进制，默认 lite。
 
 ## 开发与测试
 
 ```bash
-cargo check --workspace --all-targets
-cargo test --workspace --lib --bins
+cargo check --locked -p daemon -p ctl --all-targets
+cargo test --locked -p daemon -p ctl -p ebpf_collector --lib --bins
 node --check plugins/*/lib/*.mjs plugins/censorscope-ui/lib/client.js   # 插件语法
 ```
 

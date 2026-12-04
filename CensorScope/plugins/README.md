@@ -2,6 +2,8 @@
 
 本目录提供三个通过 dsh profile 安装的 CensorScope 插件。
 
+对外分发时，仓库根目录的 `./agentcensor dsh pack` 将这三个部分合成 `dist/dsh/censorscope-dsh-0.1.8.tgz`。完成本机服务准备后，用 `./agentcensor dsh dist/dsh --scope` 即可安装到 `web` 和 `headless` 并打开 Web。会话代理和界面仅在 `web` 启用。[四步安装流程](../../README.md#quick-start)
+
 ## 集成方式
 
 - **会话观测**：每个 Web 会话使用独立 worker，通过 `CENSORSCOPE_SESSION_ID` 为
