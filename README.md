@@ -1,268 +1,284 @@
-<div align="center">
+# AgentCensor
 
-<h1>AgentCensor</h1>
-
-<p><strong>面向 Agent 的文件隔离、安全治理与运行观测</strong></p>
-
-<p>在私有工作区中探索，在内核边界内执行，让工具调用与文件变更可以追溯。</p>
-
-<p>
-  <code>Linux</code> · <code>Rust</code> · <code>eBPF LSM</code> · <code>FUSE</code>
-</p>
-
-<p>
-  <a href="#components">组件总览</a> ·
-  <a href="#quick-start">快速开始</a> ·
-  <a href="#deepseek-harness">DeepSeek Harness</a> ·
-  <a href="#documentation">使用文档</a> ·
-  <a href="#acknowledgements">致谢</a>
-</p>
-
-</div>
-
----
-
-AgentCensor 是面向 Agent 工作负载的主机级隔离、强制与观测系统。以 **CensorPivot** 为编排入口，将 **CensorFS** 的私有文件工作区、**CensorGuard** 的内核策略和 **CensorScope** 的运行观测接入同一批次。多个工具调用共享执行边界，文件修改通过持久化的 Commit/Abort 决策发布或放弃。
-
-**首次使用？** 从 [统一安装](#quick-start) 开始，再通过 [DeepSeek Harness](#deepseek-harness) 接入 Agent。
+AgentCensor 为 Linux 上的 AI Agent 提供文件隔离、进程访问控制、模型数据隐私保护和运行观测。DeepSeek Harness（DSH）Web 是使用这些组件的主要会话入口。各组件也支持独立部署。
 
 <a id="components"></a>
 
-## Components · 组件总览
+## 组件总览
 
-<table width="100%">
-  <thead>
-    <tr>
-      <th width="25%">事务编排</th>
-      <th width="25%">文件隔离</th>
-      <th width="25%">安全强制</th>
-      <th width="25%">运行观测</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td valign="top"><strong><a href="CensorPivot/README.md">CensorPivot</a></strong><br><sub>统一接入与批次事务</sub></td>
-      <td valign="top"><strong><a href="CensorFs/README.md">CensorFS</a></strong><br><sub>可分支、可回滚的工作区</sub></td>
-      <td valign="top"><strong><a href="CensorGuard/README.md">CensorGuard</a></strong><br><sub>eBPF LSM 进程树保护</sub></td>
-      <td valign="top"><strong><a href="CensorScope/README.md">CensorScope</a></strong><br><sub>被动采集与工具调用归因</sub></td>
-    </tr>
-    <tr>
-      <td valign="top">批次请求与幂等<br>持久化 Commit/Abort<br>生命周期与故障恢复</td>
-      <td valign="top">私有 View 与 FUSE<br>版本化提交与分支合并<br>回滚与崩溃恢复</td>
-      <td valign="top">文件、执行与网络策略<br>子进程继承安全域<br>策略热更新与审计</td>
-      <td valign="top">进程、文件与网络事件<br>会话与调用级关联<br>SQLite 查询与导出</td>
-    </tr>
-    <tr>
-      <td valign="top"><a href="docs/zh/user_guide/deployment_guide/deployment.md">安装与启动 →</a><br><a href="docs/zh/user_guide/usage_guide/censorpivot.md">运行指南</a></td>
-      <td valign="top"><a href="docs/zh/user_guide/usage_guide/censorfs_cli.md">命令行指南 →</a><br><a href="docs/zh/user_guide/deepseek_harness_guide/integration.md">DSH 集成</a></td>
-      <td valign="top"><a href="docs/zh/user_guide/usage_guide/censorguard.md">策略与使用 →</a><br><a href="docs/zh/user_guide/component_guide/censorguard_dsh.md">DSH 插件</a></td>
-      <td valign="top"><a href="docs/zh/user_guide/component_guide/censorscope.md">观测指南 →</a><br><a href="docs/zh/user_guide/usage_guide/censorscope_plugins.md">DSH 插件</a></td>
-    </tr>
-  </tbody>
-</table>
-
-**一次批次，三种身份：** CensorPivot 将文件 View、安全 domain 和观测 Trace 关联到同一个 runner，顺序执行工具，再协调文件结果的发布或放弃。
-
-[查看完整运行流程 →](CensorPivot/docs/flow.md)
-
-<details>
-<summary><strong>展开：CensorPivot 如何编排一次批次</strong></summary>
-
-每个请求可以包含多个工具调用。Pivot 保证这些调用共享同一个文件 View、安全进程树和观测 Trace，并遵循“决策先落盘，第二阶段只重试原决定”的恢复原则。
-
-```text
-BatchRequest
-    │
-    ├─ 校验 request_id、工具路径、参数与资源限制
-    ├─ CensorFS VariantOpen：创建私有 Ticket / View
-    ├─ 启动 mounter，再 exec 可信 Pivot runner
-    │    ├─ 挂载私有 /workspace
-    │    ├─ runner 先 register_self：登记真实 PID / Guard domain
-    │    └─ 校验回执后 Ready，才接受工具调用
-    ├─ CensorScope track-add：从真实 runner PID 开始跟踪
-    ├─ 顺序执行 Tool 1..N
-    │    ├─ CallStart → 工具执行 → Guard 内核检查 → Scope 采集 → CallEnd
-    │    └─ 任一步失败，批次进入 Abort 路径
-    ├─ CensorFS VariantPrepare：冻结 View，生成 Candidate
-    └─ 持久化唯一决定
-         ├─ Commit → VariantPublish → Branch Head 前进
-         └─ Abort  → VariantAbort   → 丢弃私有结果
-```
-
-这里的三种身份分别由三个底层组件建立：CensorFS 的 Ticket/View 决定文件世界，CensorGuard 的 domain/group 决定可执行边界，CensorScope 的 trace/session/call 决定观测归属。Pivot 负责保证它们使用同一个真实 runner 和同一批次生命周期。
-
-</details>
+| 组件 | 定义 | 用途 |
+| --- | --- | --- |
+| [CensorScope](CensorScope/README.md) | 旁路观测 | 跟踪进程树，将工具调用和系统事件关联到会话，支持查询与导出。 |
+| [CensorGuard](CensorGuard/README.md) | 安全拦截 | 对进程树执行文件访问、程序执行和网络访问策略，记录拦截结果。 |
+| [CensorPrivacy](CensorPrivate/README.md) | 隐私保护 | 在本机检测并遮蔽敏感文本，通过隐私网关连接上游模型。 |
+| [CensorFS](CensorFs/README.md) | 文件回滚 | 为同一工作区创建隔离分支，比较、提交或放弃 Agent 的文件修改，也可回滚到已有版本。 |
+| [CensorPivot](CensorPivot/README.md) | 编排组件 | 将 CensorFS、CensorGuard 和 CensorScope 组合用于批次任务。 |
 
 <a id="quick-start"></a>
 
 ## 快速开始
 
-### 环境要求
-
-完整部署需要 Linux、systemd、cgroup v2、FUSE、BTF，以及启用 BPF LSM 的内核。构建 CensorGuard 和 CensorScope 还需要 Rust、clang、libbpf 头文件等工具。CensorFS 的持久化目录应位于本地 ext4 或 XFS；完整检查项见 [CensorPivot 安装文档](CensorPivot/docs/INSTALL.zh-CN.md)。
-
-### 一键安装原生组件
-
-在仓库根目录执行。安装器会按 CensorPivot 所需顺序构建并安装 CensorFS、CensorGuard、CensorScope、统一 daemon 和 Pivot 服务：
+### 1. 获取仓库
 
 ```bash
-cd /path/to/AgentCensor
-sudo CensorPivot/scripts/install-agentcensor.sh all
-sudo CensorPivot/scripts/install-agentcensor.sh start
+git clone https://gitcode.com/openeuler/AgentCensor.git
+cd AgentCensor
 ```
 
-首次安装或排障时先运行：
+### 2. 准备环境依赖
+
+使用带 systemd 的 Linux 主机和具有 sudo 权限的开发用户。源码安装先准备构建依赖：
 
 ```bash
-sudo CensorPivot/scripts/install-agentcensor.sh doctor
+./agentcensor deps
 ```
 
-常用运维命令：
+使用二进制包时，在解压目录执行同名命令，只安装运行依赖。Guard 需要 BPF LSM/BTF，Scope 文件观测需要 eBPF/tracefs，FS 需要 FUSE 和本地 ext4/XFS。详细要求见部署指南。小内存主机可设置 `export CARGO_BUILD_JOBS=1`，依次进行编译、模型导出和浏览器体验。
+
+<a id="源码安装"></a>
+<a id="本地部署"></a>
+
+### 3. 安装本机组件
+
+#### 从源码安装
+
+在仓库根目录执行，默认安装 Scope、Guard、Privacy 和 FS：
 
 ```bash
-sudo CensorPivot/scripts/install-agentcensor.sh status
-sudo CensorPivot/scripts/install-agentcensor.sh doctor
-sudo CensorPivot/scripts/install-agentcensor.sh stop
+./agentcensor install
 ```
 
-<details>
-<summary><strong>按组件安装与手工构建</strong></summary>
-
-也可以分别安装：
+按需组合 `--scope`、`--guard`、`--private`、`--fs`，例如：
 
 ```bash
-sudo CensorPivot/scripts/install-agentcensor.sh fs
-sudo CensorPivot/scripts/install-agentcensor.sh guard
-sudo CensorPivot/scripts/install-agentcensor.sh scope
-sudo CensorPivot/scripts/install-agentcensor.sh pivot
+./agentcensor install --guard --scope
+./agentcensor install --private
 ```
 
-安装器会创建 `censorpivot` 系统用户、配置文件、systemd unit 和所需的运行目录。不要在没有完成 `pivot` 安装时直接以 `censorpivot` 用户启动服务。
+`--private` 兼容旧参数 `--privacy`。脚本在安装系统文件时通过 sudo 提权。
 
-### 手工构建
+#### 使用二进制包
+
+下载 [AgentCensor-0.1.0.tgz](dist/AgentCensor-0.1.0.tgz) 和 [校验文件](dist/AgentCensor-0.1.0.tgz.sha256)，在文件所在目录执行：
 
 ```bash
-cd CensorFs && cargo build --release
-cd ../CensorGuard && make bpf && cargo build --workspace --release
-cd ../CensorScope && cargo build --release -p daemon -p ctl
-cd ../CensorPivot && cargo build --release && cargo test
+sha256sum -c AgentCensor-0.1.0.tgz.sha256
+tar -xzf AgentCensor-0.1.0.tgz
+cd AgentCensor-0.1.0
+./agentcensor deps
+./agentcensor install
 ```
 
-单独构建只生成当前组件的产物，不会创建系统用户、安装 daemon 或准备内核环境。生产部署应使用上面的统一安装器和 [安装文档](CensorPivot/docs/INSTALL.zh-CN.md)。
+包内包含四组件程序、Guard BPF 对象、Privacy 模型和 ONNX Runtime，支持相同的组件选项。当前包适用于 Linux x86_64、glibc ≥2.38，无需 Rust、Python 或模型导出。安装后回到源码仓库继续。
 
-</details>
+### 本机启动与验证
+
+想通过 Web 快速体验，可[跳到第四步：接入 DSH](#dsh-setup)，接入前需确保所选本机服务已启动并就绪。
+
+以下命令从仓库根目录执行，各组件均可独立使用。已有 `agentcensord` 管理的服务应复用现有实例，具体命令见对应组件文档。
+
+#### CensorScope · 旁路观测
+
+初始化并查看状态：
+
+```bash
+sudo /usr/local/bin/censorscoped init
+sudo /usr/local/bin/censorscoped status
+```
+
+仅在状态为 `stopped` 时启动：
+
+```bash
+sudo /usr/local/bin/censorscoped start
+```
+
+检查服务并跟踪当前 shell：
+
+```bash
+sudo /usr/local/bin/censorscopectl doctor
+sudo /usr/local/bin/censorscopectl track-add --root-pid "$$" --name first-run
+cat /etc/os-release
+sudo /usr/local/bin/censorscopectl trace-list
+```
+
+`storage_ready=true` 表示存储就绪。只有 `procfs` 时可跟踪进程，文件事件需要 `ebpf`。
+
+#### CensorGuard · 安全拦截
+
+启动服务并等待控制面就绪：
+
+```bash
+sudo systemctl start censorguardd
+sudo /usr/bin/censorguardctl doctor
+```
+
+验证一条允许命令和一条拒绝命令：
+
+```bash
+policy_file=$(mktemp)
+printf '%s\n' 'rules:' '  - exec deny+audit /usr/bin/echo blocked' > "$policy_file"
+sudo /usr/bin/censorguardctl policy apply --policy first-run --file "$policy_file"
+sudo /usr/bin/censorguardctl bind --domain first-run --policy first-run
+sudo /usr/bin/censorguardctl spawn --domain first-run -- /usr/bin/echo allowed
+sudo /usr/bin/censorguardctl spawn --domain first-run -- /usr/bin/echo blocked
+```
+
+第一条输出 `allowed`，第二条应被拒绝。
+
+#### CensorPrivacy · 隐私保护
+
+配置上游模型和 Key，启动网关并检查本机状态：
+
+```bash
+/usr/local/bin/censorprivacy init --upstream https://api.deepseek.com --model-id deepseek-flash
+/usr/local/bin/censorprivacy start
+/usr/local/bin/censorprivacy check
+```
+
+打开启动日志中的网关网址即可使用隐私检测页面。`check` 不调用上游；模型 Key 按 `init` 提示输入。
+
+#### CensorFS · 文件回滚
+
+启动本地服务并查看实例：
+
+```bash
+sudo bash CensorFs/scripts/start-local.sh
+sudo /usr/local/bin/censorfs --socket /run/censorfs/control.sock info
+sudo /usr/local/bin/censorfs --socket /run/censorfs/control.sock branch-list
+```
+
+再用临时实例体验两个分支的隔离写入和提交，结束时应输出 `PASS`：
+
+```bash
+PATH="/usr/local/bin:$PATH" bash CensorFs/scripts/demo-two-branch-isolation.sh
+```
 
 <a id="deepseek-harness"></a>
+<a id="dsh-setup"></a>
+<a id="安装-deepseek-harness"></a>
+<a id="在-dsh-web-中使用组件"></a>
+<a id="3-一次安装四个组件的插件"></a>
 
-## 运行 CensorPivot · DeepSeek Harness
+### 4. 接入 DSH
 
-### 1. 准备 DeepSeek Harness
+准备 Node.js ≥24.9 和 pnpm 11.28.5，以已获本机服务访问权限的用户操作。下面三种方式任选一种，各节命令均从 AgentCensor 仓库根目录开始。
 
-CensorPivot 的主要使用场景是为 DeepSeek Harness（DSH）提供隔离工作区、安全策略和运行观测。请提前安装 Node.js 22+ 和 pnpm，准备 [DeepSeek Harness 仓库](https://github.com/deepseek-ai/deepseek-harness)，并固定使用 `0.1.5-rc.2`（对应 tag `dsh-v0.1.5-rc.2`）版本。不要直接使用其它版本的 DSH：当前 CensorFS、CensorGuard、CensorScope 和 CensorPivot 插件依赖这一版本的包接口。
+将四个插件包与 `SHA256SUMS` 放到 `dist/dsh/`：
+
+| 组件 | 插件包 |
+| --- | --- |
+| CensorScope | [censorscope-dsh-0.1.8.tgz](dist/dsh/censorscope-dsh-0.1.8.tgz) |
+| CensorGuard | [censorguard-dsh-0.5.0.tgz](dist/dsh/censorguard-dsh-0.5.0.tgz) |
+| CensorPrivacy | [dsh-censorprivacy-0.3.2.tgz](dist/dsh/dsh-censorprivacy-0.3.2.tgz) |
+| CensorFS | [censorfs-deepseek-harness-0.2.3.tgz](dist/dsh/censorfs-deepseek-harness-0.2.3.tgz) |
 
 ```bash
-git clone https://github.com/deepseek-ai/deepseek-harness.git
+(cd dist/dsh && sha256sum -c SHA256SUMS)
+sudo /usr/bin/censorguardctl policy apply --policy censorguard-dsh-default \
+  --file /usr/share/doc/censorguard/policy.dsh-default.yaml
+```
+
+安装步骤同时配置 `web` 页面和 `headless` 执行端，四组件显示在同一个 Web 中。Guard 依赖的可选安装脚本会被 pnpm 11 拦截，因此 Web 安装命令保留 `--ignore-scripts`。 FS 的封装环境默认启用实验性的 Namespace Runner；策略改向与嵌套 Agent 需使用组件指南中的完整 FUSE child 模式。
+
+#### 方式一：从 DSH 源码运行（推荐）
+
+安装 DSH：按 [DSH 官方源码运行说明](https://github.com/deepseek-ai/deepseek-harness#run-from-source)构建，从 AgentCensor 仓库根目录执行：
+
+```bash
+agentcensor_repo="$PWD"
+cd ..
+git clone --branch dsh-v0.2.2-rc.1 https://github.com/deepseek-ai/deepseek-harness.git
 cd deepseek-harness
-git checkout dsh-v0.1.5-rc.2
 pnpm install
+pnpm run build
 ```
 
-### 2. 安装 CensorPivot 组合插件
-
-完成 AgentCensor 原生组件安装并启动 daemon 后，回到 **AgentCensor 仓库根目录**安装组合插件：
+安装插件并启动：在同一终端、DSH 源码目录中继续执行：
 
 ```bash
-cd /path/to/AgentCensor
-DSH_ROOT=/path/to/deepseek-harness \
-  CensorPivot/scripts/install-dsh-censorpivot.sh
+export DSH_HOME="$HOME/.dsh-agentcensor"
+plugin_dir="$agentcensor_repo/dist/dsh"
+pnpm dsh plugin --profile web add --ignore-scripts "$plugin_dir/"*.tgz
+pnpm dsh plugin --profile headless add \
+  "$plugin_dir/censorscope-dsh-0.1.8.tgz" \
+  "$plugin_dir/dsh-censorprivacy-0.3.2.tgz" \
+  "$plugin_dir/censorfs-deepseek-harness-0.2.3.tgz"
+source "$agentcensor_repo/scripts/dsh-env.sh"
+pnpm dsh web
 ```
 
-### 3. 启动 Web
-
-回到 **DeepSeek Harness 仓库根目录**，启动 `web` profile：
+以后在 DSH 源码目录启动，先加载环境，再运行 Web：
 
 ```bash
-cd /path/to/deepseek-harness
-pnpm dsh --profile web
+export DSH_HOME="$HOME/.dsh-agentcensor"
+source ../AgentCensor/scripts/dsh-env.sh
+pnpm dsh web
 ```
 
-组合插件会将 CensorFS、CensorGuard、CensorScope 接入 DSH 的 `web` 和 `headless` profile。完整环境变量、源码目录识别、打包和排障说明见 [CensorPivot 安装文档](CensorPivot/docs/INSTALL.zh-CN.md) 和 [DSH 集成说明](CensorFs/integrations/deepseek-harness/README.md)。
-
-当前组合插件提供 Guard 进程树保护、Scope 会话观测和 CensorFS 分支工具。DSH 普通对话
-中的 `read/bash` 仍由原生工具执行，尚未自动提交 Pivot `BatchRequest`，因此这些调用
-不具备 Pivot 批次的统一 Prepare/Commit/Abort。
-
-<details>
-<summary><strong>原生 CLI 与批次 Demo</strong></summary>
-
-不通过 DSH 时，统一安装后的 Pivot 主要 CLI 入口是：
+#### 方式二：通过官方 npm 包运行
 
 ```bash
-censorpivot submit --file CensorPivot/examples/batch.json
-censorpivot status <TRANSACTION_ID>
-censorpivot recover
-censorpivot doctor
+export DSH_HOME="$HOME/.dsh-agentcensor"
+plugin_dir="$PWD/dist/dsh"
+npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile web add --ignore-scripts "$plugin_dir/"*.tgz
+npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile headless add \
+  "$plugin_dir/censorscope-dsh-0.1.8.tgz" \
+  "$plugin_dir/dsh-censorprivacy-0.3.2.tgz" \
+  "$plugin_dir/censorfs-deepseek-harness-0.2.3.tgz"
+source scripts/dsh-env.sh
+npx @deepseek-ai/dsh@0.2.2-rc.1 web
 ```
 
-提交协议中的工具必须使用绝对路径，工作目录只能是 `/workspace` 下的相对路径。示例批次见：
-
-- [原子代码变更示例](CensorPivot/examples/atomic-code-change.json)
-- [批次请求示例](CensorPivot/examples/batch.json)
-- [运行 Demo](CensorPivot/scripts/run-atomic-code-change-demo.sh)
-
-在三个组件和 Pivot daemon 均已启动、`censorpivot doctor` 返回 ready 后，可以运行完整 Demo：
+以后在 AgentCensor 仓库根目录启动：
 
 ```bash
-cd CensorPivot
-CENSORPIVOT_DEMO_GUARD_GROUP=censorguard-dsh-default \
-  scripts/run-atomic-code-change-demo.sh
+export DSH_HOME="$HOME/.dsh-agentcensor"
+source scripts/dsh-env.sh
+npx @deepseek-ai/dsh@0.2.2-rc.1 web
 ```
 
-该 Demo 在一个私有 View 中生成并校验文件。两步全部成功才发布 Branch Head，任何生成、策略、观测或校验失败都会放弃本批次。
+#### 方式三：使用 AgentCensor 封装脚本
 
-</details>
+脚本准备 npm 版 DSH 和 pnpm、安装插件、加载运行环境并打开 Web：
 
-## 安全边界与已知限制
+```bash
+export DSH_HOME="$HOME/.dsh-agentcensor"
+./agentcensor dsh dist/dsh
+```
 
-- CensorGuard 默认 fail-closed；CensorScope 是观测组件，不能替代 Guard 的安全结论。
-- CensorPivot 的原子性覆盖 CensorFS 文件修改和自身 Commit/Abort 决策，不覆盖网络请求、外部数据库、消息发送等带外副作用。
-- CensorFS 当前明确不支持 symlink、hardlink、xattr、ACL、设备节点、FIFO、socket、chown、共享可写 mmap、在线 GC 和跨分支原子提交。
-- 组件 daemon 和控制面依赖 Unix socket、合适的 UID/GID、`/dev/fuse`、cgroup v2、BTF 与 BPF LSM；缺少这些条件时应先看 `doctor` 输出和 [部署文档](CensorPivot/docs/INSTALL.zh-CN.md)。
+以后启动：
 
-更完整的崩溃矩阵、信任边界和接口约束见 [CensorPivot 设计文档](CensorPivot/docs/DESIGN.zh-CN.md)、[运行流程](CensorPivot/docs/flow.md)。
+```bash
+export DSH_HOME="$HOME/.dsh-agentcensor"
+./agentcensor dsh web
+```
+
+按需安装可附加组件参数，例如 `./agentcensor dsh dist/dsh --guard --scope`。
+
+### 在 Web 中体验
+
+打开终端打印的完整网址，默认端口为 `3080`；远程主机可加 `--no-open`。完成插件安装后新建会话：
+
+- **旁路观测**：让 Agent 读取测试工作区文件，在「CensorScope」查看工具调用和事件。
+- **安全拦截**：在「安全策略」确认 `protected`，在「安全拦截审计」查看拒绝记录。
+- **隐私保护**：选择 `CensorPrivacy / <已配置模型>`，在「隐私」查看原文和遮蔽结果。
+- **文件回滚**：输入 `/censorfs-doctor`，再执行 `/explore 2 在各自分支创建 plan.txt`，在「Worlds」预览、采用或放弃候选。
 
 <a id="documentation"></a>
 
-## 使用文档
+## 更多文档
 
-| 从这里开始 | 内容 |
-| --- | --- |
-| [用户指南目录](docs/zh/user_guide/_toc.yaml) | 项目简介、部署、运行与各组件使用说明 |
-| [安装与启动](docs/zh/user_guide/deployment_guide/deployment.md) | 环境准备、统一部署、状态检查和故障排查 |
-| [DeepSeek Harness 集成](docs/zh/user_guide/deepseek_harness_guide/integration.md) | 插件安装、Parallel Worlds 和运行配置 |
-| [批次运行流程](CensorPivot/docs/flow.md) | 私有工作区、安全进程树与观测 Trace 的协作过程 |
+各组件的配置、命令和示例见上方组件 README。
 
-## 开发与测试
-
-各组件拥有独立的 Cargo workspace 和测试入口。修改跨组件协议或 Pivot 编排逻辑时，建议至少运行：
-
-```bash
-(cd CensorFs && cargo test)
-(cd CensorGuard && cargo test --workspace --offline)
-(cd CensorScope && cargo test --workspace --lib --bins)
-(cd CensorPivot && cargo test)
-```
-
-需要真实 FUSE、eBPF、mount namespace 或 BPF LSM 的验收必须在满足内核条件的 Linux 主机执行，普通开发机上的单元测试不能替代该验收。
+- [本机部署与故障排查](docs/zh/user_guide/deployment_guide/deployment.md)
+- [DSH profile、用户权限与插件升级](docs/zh/user_guide/deepseek_harness_guide/integration.md)
 
 ## 许可证
 
-本项目采用 [MulanPSL-2.0](LICENSE) 许可证。
+本项目采用木兰宽松许可证第 2 版。[MulanPSL-2.0](LICENSE)
 
 <a id="acknowledgements"></a>
 
 ## 致谢
 
-感谢 **AcTrail** 项目及其作者提供的设计启发。AgentCensor 在进程树追踪集合维护、运行时观测与事件生命周期管理等方面参考了 AcTrail 的思路，并结合 CensorFS 的可恢复文件状态、CensorGuard 的内核强制和 CensorPivot 的批次事务模型形成当前实现。相关借鉴会继续在代码注释和设计文档中保持可追溯；如需了解具体边界，请参阅 [完整运行流程](CensorPivot/docs/flow.md)。
-
-同时感谢 Rust、Linux、eBPF、FUSE、systemd、SQLite 以及 DeepSeek Harness 社区提供的基础设施和工具。
+感谢 AcTrail 项目及其作者在进程树追踪、运行观测和事件生命周期管理方面提供的设计启发。感谢 Rust、Linux、eBPF、FUSE、systemd、SQLite 和 DeepSeek Harness 社区。
