@@ -117,3 +117,26 @@ test('source CLI shares the DSH Scope module and Guard has no retired client dep
   const guard = JSON.parse(await readFile(resolve(guardRoot, 'package.json'), 'utf8'))
   assert.ok(!guard.dsh.client.inject.includes('@deepseek-ai/dsh-client-runtime'))
 })
+
+test('registers the authenticated Scope route for the Cordis plugin lifetime', async () => {
+  const plugin = await import('../lib/index.mjs')
+  assert.deepEqual(plugin.inject, ['webServer', 'connection'])
+  let route, dispose, rejection
+  const ctx = {
+    webServer: { register(entry) { assert.equal(route, undefined); route = entry; return () => { route = undefined } } },
+    connection: { requestRejection: () => rejection },
+    effect(register) { dispose = register() },
+  }
+  plugin.apply(ctx)
+  assert.equal(route.path, '/censorpivot/call')
+  for (const [denied, method, status] of [[401, 'GET', 401], [403, 'GET', 403], [undefined, 'POST', 405], [undefined, 'GET', 400]]) {
+    rejection = denied
+    const res = { writeHead(code) { this.status = code; return this }, end() {} }
+    await route.handler({ method, url: route.path }, res)
+    assert.equal(res.status, status)
+  }
+  dispose()
+  plugin.apply(ctx)
+  dispose()
+  assert.equal(route, undefined)
+})
