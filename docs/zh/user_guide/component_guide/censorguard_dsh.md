@@ -5,6 +5,8 @@
 
 系统构建见 [构建指南](../../../../CensorGuard/docs/构建指南.md);Censorguard 整体使用见 [使用手册](../../../../CensorGuard/docs/使用手册.md)。
 
+以下构建命令在 AgentCensor 的 `CensorGuard/` 目录执行；DSH 使用 Node.js ≥24.9、pnpm 11.28.5 和 `0.2.2-rc.1`。
+
 ## 1. 架构概览
 
 ### 1.1 整树包裹(默认降级不阻塞)
@@ -27,8 +29,8 @@ attach 失败则 DSH 启动失败)。
         5s 心跳比对 boot_id, daemon 重启即自动重 attach
 
 委托面: DSH Host 插件 → censorguard-grpc (127.0.0.1:50051, 非特权)
-        → ui.sock (0666) 白名单组策略读写 + 运行时开关切换
-        (daemon 永不监听网络; systemd 下 daemon --spawn-grpc 自动派生守护)
+        → ui.sock (0666) 白名单组策略读写 + daemon 配置只读查询
+        (daemon 永不监听网络; daemon.spawn_grpc: true 时自动派生守护)
 
 事件面: eBPF ringbuf → daemon events.sock → gRPC 流
         → Host 有界缓存 (5000 条 / 10 MiB) → Client 长轮询 → WebUI 审计页签
@@ -58,9 +60,9 @@ attach 失败则 DSH 启动失败)。
 
 | 条件 | 验证方法 |
 |---|---|
-| daemon 已运行且带 `--spawn-grpc` | `systemctl status censorguardd`;`ss -tln \| grep 50051` |
+| daemon 已运行且配置 `daemon.spawn_grpc: true` | `systemctl status censorguardd`;`ss -tln \| grep 50051` |
 | gRPC 适配器已安装 | `ls /usr/bin/censorguard-grpc` |
-| DSH 策略组已由 root 下发 | `sudo censorguardctl policy-dump \| grep censorguard` |
+| DSH 策略组已由 root 下发 | `sudo censorguardctl status --json`，检查 `censorguard-dsh-default` |
 | 当前用户在 `censorguard` 组 | `id \| grep censorguard`(**加入后需重新登录才生效**) |
 | DSH 可用且 profile 已初始化 | 四者任一:`--dsh` 指定源码仓库、`$DSH_BIN`、PATH 上的 `dsh`、npx 可达 `@deepseek-ai/dsh`;`ls ~/.dsh/profiles/web/` |
 | 插件已构建 | `plugins/dsh-censorguard/dist/` 与 `lib/client.js` 存在 |
@@ -70,8 +72,8 @@ attach 失败则 DSH 启动失败)。
 ### 3.1 构建插件
 
 ```bash
-cd plugins/dsh-censorguard
-pnpm install && pnpm build
+pnpm --dir plugins/dsh-censorguard install --frozen-lockfile
+make plugin
 ```
 
 ### 3.2 root 一次性准备
@@ -79,11 +81,11 @@ pnpm install && pnpm build
 ```bash
 # 下发 DSH 默认策略组(黑名单式,防 DSH 起不来;跨重启持久,只需一次)
 sudo censorguardctl policy apply \
-    --name censorguard-dsh-default \
+    --policy censorguard-dsh-default \
     --file config/policy.dsh-default.yaml
 
-# 把使用 DSH 的普通用户加入 censorguard 组(组内用户才能连各 socket)
-sudo usermod -aG censorguard <用户名>
+# 把使用 DSH 的普通用户加入 censorguard 组（将 alice 换为实际用户名）
+sudo usermod -aG censorguard alice
 ```
 
 > 用户加入组后**必须重新登录**(或重启会话),否则 SO_PEERCRED 判定无
@@ -94,21 +96,22 @@ sudo usermod -aG censorguard <用户名>
 普通用户执行（以源码仓库形态调用 dsh 为例）:
 
 ```bash
-cd ~/deepseek-harness-master
-pnpm dsh plugin --profile web add /path/to/CensorGuard/plugins/dsh-censorguard
+cd /path/to/deepseek-harness
+pnpm dsh plugin --profile web add --ignore-scripts /path/to/AgentCensor/CensorGuard/dist/censorguard-dsh-0.5.0.tgz
 ```
 
 插件是**单包**:包的 `dsh.bundle` 声明让它在 `dsh plugin add` 后自动进入
 profile 的层列表,`cordis.patch.yml` 随之叠加进组合树。插件装进 **profile
-数据目录**(`$DSH_HOME/profiles/<name>`,默认 `~/.dsh`)里的依赖是指回插件
-工作区的符号链接,源码仓库只用于调用 CLI、不被修改。
+数据目录**(`$DSH_HOME/profiles/<name>`,默认 `~/.dsh`)里保存的是归档安装的包,
+DSH 源码仓库只用于调用 CLI、不被修改。`--ignore-scripts` 跳过依赖的安装脚本，
+预构建归档已含 `dist/` 和 `lib/client.js`。统一四包构建时，同名归档位于 AgentCensor 的 `dist/dsh/`。
 
 验证组装结果（离线组合 patch 层,不启动服务）:
 
 ```bash
 pnpm dsh --profile web --dump-config     # 输出应含 censorguard-bootstrap/host/ui 三行
 # 或插件自带的校验脚本(四级探测链定位 dsh: --dsh / $DSH_BIN / PATH / npx 兜底)
-node /path/to/plugins/dsh-censorguard/bin/dump-config.mjs --dsh ~/deepseek-harness-master
+node /path/to/AgentCensor/CensorGuard/plugins/dsh-censorguard/bin/dump-config.mjs --dsh /path/to/deepseek-harness
 ```
 
 > 从旧四包形态迁移:`pnpm dsh plugin --profile web remove @censorguard/dsh-bundle
@@ -123,7 +126,7 @@ pnpm dsh web        # 启动 DSH,日志应出现:
                     # [censorguard-host] RPC 通道已注册: ...
 
 # 或独立自检脚本(不启动 DSH)
-node scripts/test/censorguard-dsh-selfcheck.mjs
+node /path/to/AgentCensor/CensorGuard/scripts/test/censorguard-dsh-selfcheck.mjs
 ```
 
 attach 成功后域名形如 `dsh-<uid>-<tgid>-<starttime>`(多实例 DSH 可在
@@ -140,7 +143,7 @@ DSH WebUI 的设置区出现"安全策略"区块:
 - **策略编辑器**:直接展示/编辑当前绑定组的 YAML 原文;**校验策略**只编译
   不生效;**保存并重新加载**带版本乐观锁(他人改过会提示冲突重新读取)。
   只能编辑当前绑定组,不能动 `__base__` 或其他组。
-- **运行时开关**:六个 enable/audit 开关即点即切(等价 `ctl set`)。
+- **daemon 开关**:六个 enable/audit 开关由 `base.yaml` 的 `daemon` 段管理，Web 只读展示；修改后由管理员重启 daemon 生效。
 
 权限边界:**只有本机(loopback)浏览器能调用写接口**,远程浏览器打开
 WebUI 只读——写请求在 RPC 通道层就被拒绝(403)。
@@ -177,11 +180,13 @@ patch 层随包摘除,所有 inject 闸门回落到 DSH 原始配置,DSH 回到�
 
 ### 5.2 更新插件代码
 
-profile 里的 `@censorguard/dsh` 依赖是**指向插件工作区的符号链接**,更新
-只需重建工作区产物后重启 DSH:
+profile 里的 `@censorguard/dsh` 来自已安装的归档。更新时重新构建、打包并安装，
+然后重启 DSH；只修改源码不会刷新 profile 中的副本：
 
 ```bash
-cd plugins/dsh-censorguard && pnpm build
+cd /path/to/AgentCensor/CensorGuard
+make plugin
+dsh plugin --profile web add --ignore-scripts "$PWD/dist/censorguard-dsh-0.5.0.tgz"
 # 重启 DSH(pnpm dsh web)
 ```
 
@@ -201,7 +206,7 @@ sudo systemctl start censorguardd
 | WebUI 保护状态显示"未启用",日志有 `references uninstalled group "censorguard-dsh-default"` | 策略组未下发:root 执行 §3.2 的 `policy apply`。下发后插件后台重试会自动转 protected,无需重启 DSH |
 | WebUI 保护状态显示"未启用",日志有 `connect EACCES /run/censorguard/dsh.sock` | 用户不在 `censorguard` 组,或加组后未重新登录 |
 | DSH 启动直接失败,报 attach 相关错误 | `cordis.patch.yml` 里 `blockOnFailure` 被改成了 `true`(fail-closed);恢复默认 `false` 即可降级启动 |
-| WebUI 连不上、报 `ECONNREFUSED 127.0.0.1:50051` | gRPC 适配器未运行:systemd unit 需带 `--spawn-grpc --grpc-bin /usr/bin/censorguard-grpc`(重装后 `daemon-reload` + restart);手动部署可 `sudo censorguard-grpc` |
+| WebUI 连不上、报 `ECONNREFUSED 127.0.0.1:50051` | 检查同一份 Guard YAML 中的 `daemon.spawn_grpc: true` 和 `daemon.grpc_bin: /usr/bin/censorguard-grpc`，由管理员重启服务后再验证；这些字段不再作为 daemon CLI 参数传入 |
 | WebUI 报 `Cannot find module .../lib/client.js` | client 浏览器 bundle 未构建,`cd plugins/dsh-censorguard && pnpm build` |
 | 插件目录 `pnpm install` 报 `ERR_PNPM_IGNORED_BUILDS` | pnpm ≥10 拦 esbuild/protobufjs 的构建脚本:插件根的 `pnpm-workspace.yaml` 已白名单,确认它存在且未被删除 |
 | 保存策略报 `requires policy_yaml and expected_revision` | daemon 与 unit 版本不匹配的老部署问题(已修复),升级到 59d54d0 之后并同步二进制 |

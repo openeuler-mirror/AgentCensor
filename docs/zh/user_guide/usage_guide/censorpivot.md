@@ -22,6 +22,7 @@ sudo CensorPivot/scripts/install-agentcensor.sh start
 不执行下面的批次事务流程。先按部署路径修改 `censord.example.json`，再运行：
 
 ```bash
+cd /path/to/AgentCensor/CensorPivot
 sudo install -d -m 0750 /etc/agentcensor
 sudo install -m 0640 censord.example.json /etc/agentcensor/censord.json
 sudo target/release/censord init
@@ -68,13 +69,13 @@ CensorPivot 提供一个 DSH 安装入口，把 CensorFS、CensorGuard、CensorS
 `@agentcensor/censorpivot-headless` 配套层。各组件包仍作为普通运行时依赖安装，因此不会
 重复应用原来的 bundle patch，浏览器端的 `dsh.client` 声明则继续生效。
 
-已安装 Node.js 22+、pnpm 和 dsh 后，在仓库根目录执行：
+已安装 Node.js ≥24.9、pnpm 11.28.5 和 DSH `0.2.2-rc.1` 后，在仓库根目录执行：
 
 ```bash
 CensorPivot/scripts/install-dsh-censorpivot.sh
 ```
 
-脚本会在需要时自动生成八个本地 tarball，然后配置 `web` 和 `headless` 两个 profile。
+脚本会在需要时自动生成七个本地 tarball，然后配置 `web` 和 `headless` 两个 profile。
 可用 `DSH_HOME` 指定独立的 DSH 数据目录，用 `DSH_BIN=/path/to/dsh` 指定可执行文件，
 或用 `DSH_ROOT=/root/deepseek-harness` 指定源码目录。变量赋值的 `=` 两边不能有空格。
 安装器也会自动查找当前目录及 AgentCensor 相邻的 `deepseek-harness/`。用
@@ -98,6 +99,10 @@ CensorGuard 对整棵进程树做内核强制，并向 CensorScope 标记每个�
 Candidate、持久化 Commit 决策并发布；任一步失败则持久化 Abort 决策并清理。
 
 核心约束是：**决策先落盘，第二阶段后执行；一旦决定，只能重试原决定。**
+
+普通 DSH 对话工具目前只组合组件能力，尚未自动进入 `BatchRequest` 事务流程。
+下述 CLI 批次由可信 runner 在启动后通过 Guard 的 `register_self` 协议完成进程登记，
+不再依赖独立的 `censorguard-exec` launcher。
 
 ## 构建与测试
 
@@ -141,7 +146,7 @@ sudo -u censorpivot /usr/local/bin/censorpivot serve --config /etc/censorpivot/c
 
 ```bash
 target/release/censorpivot submit --file examples/batch.json
-target/release/censorpivot status <TRANSACTION_ID>
+target/release/censorpivot status "TRANSACTION_ID"  # 替换为 submit 返回的事务 ID
 target/release/censorpivot recover
 target/release/censorpivot doctor
 ```

@@ -4,7 +4,35 @@
 > `feature/in-process-runner-local` 合并带来的 **Namespace Runner 模型**取代
 > （见 README.md「两条路线的边界」）。所述的路径重写层与 P0 沙箱补丁
 > （`in-process-path-rewrite.js`、`in-process-runtime.js`）已从树中删除，git 历史可查。
-> 保留本文仅作设计决策与实测记录存档。
+> 下方先给出当前版本的运行方法，再保留原设计与实测记录。历史章节中的已删除模块、
+> DSH hook 草案和测试结果不代表当前部署方式，也无需为它们修改 DSH 源码。
+
+## 当前版本的 Namespace Runner
+
+当前适配 DSH `0.2.2-rc.1`、Node.js ≥24.9 和 pnpm 11.28.5。
+`branch_explore_inprocess` 保留 Agent 与模型上下文在 Host，将文件工具和 shell 请求
+送到独立 mount namespace 内的 `runner-process.js`，由 Runner 在真实 `/workspace` 执行。
+当前模块为 `in-process-provider.js`、`namespace-runtime.js` 和 `runner-*.js`，
+不再依赖下文的参数重写层或共享 session 路由器。
+
+先在 AgentCensor 根目录完成 `./agentcensor install --fs`，启动本机 FS 服务，
+并准备 `dist/dsh/censorfs-deepseek-harness-0.2.3.tgz`。在已构建的 DSH 源码目录执行：
+
+```bash
+agentcensor_repo=/path/to/AgentCensor
+export DSH_HOME="$HOME/.dsh-agentcensor"
+pnpm dsh plugin --profile web add "$agentcensor_repo/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz"
+pnpm dsh plugin --profile headless add "$agentcensor_repo/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz"
+source "$agentcensor_repo/scripts/dsh-env.sh"
+pnpm dsh web
+```
+
+封装环境启用 `CENSORFS_INPROCESS_ONLY=1`，因此 `/explore 2 <任务>` 使用 Runner。
+在 Web 中先运行 `/censorfs-doctor`，确认 socket、FUSE、Node、bwrap 和 mounter 可用。
+Runner 当前是实验性路径，只支持 `inProcessMaxDepth: 0|1`；策略改向与嵌套 Agent
+使用完整 FUSE child 模式。配置 `runnerIsolation` 可要求 cgroup 生命周期或资源隔离，
+达不到要求时按配置报告降级或 fail closed。完整示例在
+[Parallel Worlds 指南](integration.md#进程内-namespace-runner)。
 
 > 分支 `feature/in-process-subagents`。在 Parallel Worlds MVP（进程外子 Harness）之外，
 > 本分支新增**进程内子代理**模型：子代理是宿主进程里的协程，通过 `ctx.subagents` 的
@@ -190,17 +218,14 @@ Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@deepseek-ai/dsh-llm'
   imported from .../integrations/deepseek-harness/src/index.js
 ```
 
-修复（实测 openEuler 24.03 / dsh 0.1.5-rc.2 / pnpm 11.22.0）：
+当前版本使用预构建归档安装，避免旧版目录安装的 peer 解析问题。以下命令替代原来的 `file:` 修复步骤：
 
 ```bash
-P=~/.dsh/profiles/headless   # 换成你的 profile
-cd "$P"
-# 1) 改用 file:（拷贝语义），插件落进 profile 的 node_modules，peer 可从 profile 树解析
-pnpm remove @censorfs/deepseek-harness
-pnpm add "file:/绝对路径/integrations/deepseek-harness"
-# 2) 补齐缺失的 peer（缺哪个装哪个；国内可加 --registry=https://registry.npmmirror.com）
-pnpm add @deepseek-ai/dsh-sdk-client@0.1.5-rc.2
-pnpm add @deepseek-ai/dsh-sdk-protocol@0.1.5-rc.2
+export DSH_HOME="$HOME/.dsh-agentcensor"
+plugin_file=/path/to/AgentCensor/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz
+dsh plugin --profile web add "$plugin_file"
+dsh plugin --profile headless add "$plugin_file"
+cd "$DSH_HOME/profiles/headless"
 ```
 
 装完用入口导入探针确认（期望 `ENTRY_IMPORT_OK`）：
@@ -218,24 +243,32 @@ import('file://' + dir + '/src/index.js')
 "
 ```
 
-版本说明：插件 peerDependencies 固定 `0.1.0-rc.7`，rc.8 运行时实测可正常加载与运行
-（缺失的 peer 直接装运行时同版本即可）。注意 `file:` 安装是**拷贝**，改插件源码后需重跑
-`pnpm add file:...` 刷新。
+版本说明：当前插件 peerDependencies 对齐 `0.2.2-rc.1`。不要沿用旧版 `0.1.0-rc.7`
+或 `0.1.5-rc.2` 的 peer 包。归档安装保存的是包内容，修改源码后需重新打包、安装并重启 DSH。
 
 ## 验证
 
 ```bash
-# Rust（真机）
-cargo check --workspace && cargo test -p censorfs-core          # 含 pid/session 路由控制面单测
-cargo build --release
+# 在 AgentCensor/CensorFs 目录执行；下面两个路由 smoke 用于仍保留的底层路由能力
+cd /path/to/AgentCensor/CensorFs
+cargo check -p 'censorfs*' --all-targets --locked
+cargo test -p censorfs-core --locked
+cargo build -p 'censorfs*' --release --locked
 bash scripts/openeuler-inprocess-smoke.sh                      # FUSE 真机冒烟（路由 + 原地挂载）
 bash scripts/openeuler-session-router-smoke.sh                 # 零模型 Session Router 冒烟（env/cwd/父链归属）
 
-# JS（本机，需要 node）
-npm install && npm test                                        # 现有 + in-process-runtime 单测
+# 当前 Runner 验收（目标机）
+bash scripts/openeuler-namespace-runner-smoke.sh
+bash scripts/openeuler-namespace-runner-cgroup-fault-smoke.sh
+
+# JS（本机，需要 node；包含当前 Runner 单测）
+cd integrations/deepseek-harness
+npm test
 ```
 
 ### 实测状态（openEuler 24.03 AArch64，v2）
+
+以下保留原分支的历史实测记录，不能替代当前版本的 Runner/FUSE 目标机验收。
 
 - **Rust（v2 核心）**：`cargo check --workspace` ✅；单测 session 5/5、pid 3/3、fuse adapter 4/4
   （含 stat 解析与**有界父进程链边界**）✅；`cargo build --release` ✅（主机 rustfmt 不可用）。

@@ -4,7 +4,7 @@
 
 **共同 FUSE 数据面**：每个 variant 一个独立 CensorFS View（copy-on-write 覆盖层），写入私有 Upper/Delta；`prepare`→Candidate→`publish` 才把 delta 合并成新 Generation。无共享文件系统模式、无 git worktree 模式。
 
-当前适配 DeepSeek Harness `0.1.5-rc.2`（npm 包 `@deepseek-ai/*@0.1.5-rc.2`，git tag `dsh-v0.1.5-rc.2`）。Harness 仍是 developer preview；升级前必须重跑这里的 unit test、Session event snapshot 和 openEuler 真机 smoke。
+运行环境为 Node.js ≥24.9、pnpm 11.28.5，当前适配 DeepSeek Harness `0.2.2-rc.1`（npm 包 `@deepseek-ai/*@0.2.2-rc.1`，git tag `dsh-v0.2.2-rc.1`）。Harness 仍是 developer preview；升级前必须重跑这里的 unit test、Session event snapshot 和 openEuler 真机 smoke。
 
 ## 架构：三个协同件
 
@@ -58,17 +58,39 @@ Web profile（父进程，控制面）
 
 ## 安装（当前唯一路径：从源码仓）
 
-插件尚未发布到 npm registry——**唯一受支持的安装方式是从源码仓打包后 tarball 安装**。目标机须为 openEuler/Linux，具备 `/dev/fuse`、mount namespace 与 XFS/ext4 backing store。
+插件尚未发布到 npm registry，使用本仓库提供的 tarball 安装；已有发布包时可跳过源码打包。目标机须为 openEuler/Linux，具备 `/dev/fuse`、mount namespace 与 XFS/ext4 backing store。
+
+
+优先按 DSH 官方源码方式准备宿主，在已构建的 `deepseek-harness/` 目录用官方插件命令安装统一发布包：
+
+```bash
+agentcensor_repo=/path/to/AgentCensor
+export DSH_HOME="$HOME/.dsh-agentcensor"
+pnpm dsh plugin --profile web add "$agentcensor_repo/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz"
+pnpm dsh plugin --profile headless add "$agentcensor_repo/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz"
+source "$agentcensor_repo/scripts/dsh-env.sh"
+pnpm dsh web
+```
+
+这条入口使用 Runner；下文保留独立主插件与 event-exporter 的打包、凭据、完整 child 部署及排障步骤。
+使用这些脚本前需在 PATH 中提供 `dsh` 命令。完整 child 使用 `censorfs-explore.env`，
+并设置 `CENSORFS_INPROCESS_ONLY=0 CENSORFS_FUSE_ONLY=1`，避免与 Runner 的环境开关混用。
 
 ```bash
 # 0) 获取源码（安装机与构建机可以是同一台）
-git clone https://gitcode.com/cloudyyy1234/BranchorFS
-cd CensorFS
+git clone https://gitcode.com/openeuler/AgentCensor.git
+cd AgentCensor
+./agentcensor deps
+./agentcensor install --fs
+cd CensorFs
 
 # 1) CensorFS 二进制（censorfs / censorfsd / censorfs-mounter）
-#    有 release 归档： CENSORFS_RELEASE_URL=… ./scripts/install-censorfs-binaries.sh
-#    没有归档就本地构建：source ~/.cargo/env && cargo build --release --locked
-#                        然后自行 install 到 $PATH 或改 CENSORFS_COMMAND/MOUNTER 指向 target/release
+#    上一步已安装本机程序。只构建不安装时执行 cargo build -p 'censorfs*' --release --locked。
+#    原生辅助程序在 /usr/libexec/censorfs，下方脚本需要从 PATH 找到它们。
+export PATH="/usr/local/bin:/usr/libexec/censorfs:$PATH"
+export CENSORFS_COMMAND=/usr/local/bin/censorfs
+export CENSORFS_MOUNTER_BIN=/usr/libexec/censorfs/censorfs-mounter
+export CENSORFS_MOUNTER=/usr/libexec/censorfs/dsh-mounter
 
 # 2) 打包两个插件 tarball（主插件 + event-exporter）
 ./scripts/package-explore.sh ./dist/explore
@@ -77,6 +99,7 @@ cd CensorFS
 #    凭据文件必须自备：/secure/.credentials.yaml（dsh 官方凭据层，子进程经 sudo env_reset 后唯一可靠的 key 来源）
 DSH_CREDENTIALS_FILE=/secure/.credentials.yaml ./scripts/deploy-explore.sh ./dist/explore
 source ./censorfs-explore.env
+export CENSORFS_INPROCESS_ONLY=0 CENSORFS_FUSE_ONLY=1
 
 # 4) 数据面
 ./integrations/deepseek-harness/demos/run-demo.sh code-fix /some/xfs-or-ext4/dir   # init store + daemon + demo
@@ -86,19 +109,20 @@ source ./censorfs-explore.env
 
 ## 打包与部署
 
-仓库根目录提供可重复的双插件打包和目标机部署入口。打包会生成主插件与 `event-exporter` 两个 tarball，并为每个包生成 SHA-256 文件；tarball 安装不会触发本地目录安装的 `link:` peer 依赖陷阱：
+`CensorFs/` 目录提供可重复的双插件打包和目标机部署入口；下列命令均从该目录执行。打包会生成主插件与 `event-exporter` 两个 tarball，并为每个包生成 SHA-256 文件；tarball 安装不会触发本地目录安装的 `link:` peer 依赖陷阱：
 
 ```bash
 # 在 Linux/openEuler 构建机执行
 scripts/package-explore.sh ./dist/explore
 
 # 在目标机执行；第二个参数可省略，默认使用仓库内 dist/explore
-DSH_CREDENTIALS_FILE=/secure/path/.credentials.yaml \\
+DSH_CREDENTIALS_FILE=/secure/path/.credentials.yaml \
   scripts/deploy-explore.sh ./dist/explore
 source ./censorfs-explore.env
+export CENSORFS_INPROCESS_ONLY=0 CENSORFS_FUSE_ONLY=1
 ```
 
-`deploy-explore.sh` 会安装 `dsh-jsonrpc-agent`、将主插件装入 `web` profile、将 `event-exporter` 装入 `headless` profile，并写出最小环境文件。它**不会**把 `DEEPSEEK_API_KEY` 写入文件；由于子进程可能经过 sudo `env_reset`，必须通过 `DSH_CREDENTIALS_FILE` 提供 dsh 官方 `.credentials.yaml`，缺失时部署直接失败。CensorFS 三个 Rust 二进制仍由 `scripts/install-censorfs-binaries.sh` 单独安装。
+`deploy-explore.sh` 会安装 `dsh-jsonrpc-agent`、将主插件装入 `web` profile、将 `event-exporter` 装入 `headless` profile，并写出最小环境文件。它**不会**把 `DEEPSEEK_API_KEY` 写入文件；由于子进程可能经过 sudo `env_reset`，必须通过 `DSH_CREDENTIALS_FILE` 提供 dsh 官方 `.credentials.yaml`，缺失时部署直接失败。本机 Rust 程序先由 AgentCensor 根目录的 `./agentcensor install --fs` 安装，插件部署不代替本机安装。普通用户还需获得 mounter 的受控 sudo 权限。
 
 打包与部署完成后，先执行无模型的命令/文件检查，再按“验证”章节运行真实 `branch_explore`；真实 explore 会产生模型费用。
 
@@ -107,15 +131,15 @@ source ./censorfs-explore.env
 早期版本用 `file:` 目录方式安装，profile 里可能留着一个**陈旧实体副本**（改源码不生效、甚至会缺新版文件）。升级步骤：
 
 ```bash
-export DSH_HOME=$HOME/.dsh
-dsh plugin --profile <web|headless> remove @censorfs/deepseek-harness
-rm -rf "$DSH_HOME/profiles/<profile>/node_modules/@censorfs/deepseek-harness"   # 关键：清掉陈旧副本
-dsh plugin --profile <profile> add /path/to/censorfs-deepseek-harness-0.1.1.tgz
+export DSH_HOME="$HOME/.dsh-agentcensor"
+profile=web    # 对 headless 也执行一次，保持两个 profile 的版本一致
+dsh plugin --profile "$profile" remove @censorfs/deepseek-harness
+dsh plugin --profile "$profile" add /path/to/AgentCensor/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz
 # 验证加载的是新代码（应含 fuse-provider.js 与文件通道标记）：
-grep -c 'task-file\|taskFilePath' "$DSH_HOME/profiles/<profile>/node_modules/@censorfs/deepseek-harness/src/fuse-provider.js"   # 期望 ≥ 1
+rg 'task-file|taskFilePath' "$DSH_HOME/profiles/$profile/node_modules/@censorfs/deepseek-harness/src/fuse-provider.js"
 ```
 
-同版本号 tarball 会被 pnpm store 复用导致"看起来装了但没换"，所以务必先 `remove` + 删副本再加。
+插件改动后应更新版本并重新打包；已有旧副本时先通过 `plugin remove` 移除再安装，最后重启 DSH，避免继续加载旧内容。统一发布的 FS 包已包含 event-exporter，无需再同时安装独立的旧 event-exporter 包。
 
 ### 发布自测清单
 
@@ -125,8 +149,8 @@ grep -c 'task-file\|taskFilePath' "$DSH_HOME/profiles/<profile>/node_modules/@ce
 |---|---|---|---|
 | 1 | 插件单测 | `cd integrations/deepseek-harness && node --test --test-isolation=none` | 全绿（Windows）；Linux 可去掉 `--test-isolation` |
 | 2 | 适配器语法 | `sh -n integrations/deepseek-harness/bin/dsh-jsonrpc-agent` | 无输出 |
-| 3 | Rust 编译 | `cargo build --release --locked` | 成功 |
-| 4 | Rust 测试 | `TMPDIR=/var/tmp cargo test --locked`（backing 必须 XFS/ext4，/tmp tmpfs 会被拒） | 全绿（core_flow 20/20） |
+| 3 | Rust 编译 | `cargo build -p 'censorfs*' --release --locked` | 成功 |
+| 4 | Rust 测试 | `TMPDIR=/var/tmp cargo test -p censorfs-core --locked`（backing 必须 XFS/ext4，/tmp tmpfs 会被拒） | 相关用例通过，以当前测试输出为准 |
 | 5 | 打包 | `scripts/package-explore.sh` | 两个 tarball + `.sha256` |
 | 6 | 部署冒烟 | `DSH_CREDENTIALS_FILE=… scripts/deploy-explore.sh` | web/headless 入口探针 `ENTRY_IMPORT_OK` |
 | 7 | 适配器冒烟 | `echo 'reply: OK' \| $DSH_CENSORFS_CHILD_COMMAND --model … --provider …` | 输出 `OK`、exit 0 |
@@ -137,8 +161,9 @@ grep -c 'task-file\|taskFilePath' "$DSH_HOME/profiles/<profile>/node_modules/@ce
 `dsh plugin`/pnpm 以目录方式安装本地插件时默认生成 `link:` 符号链接，运行期解析不到 peer 包会报 `Cannot find package '@deepseek-ai/dsh-llm'`。优先使用上面的 `pnpm pack` + tarball 流程；若必须从目录安装，则改用 `file:` 复制安装并补齐 peer：
 
 ```bash
-pnpm add file:/path/to/CensorFS/integrations/deepseek-harness
-pnpm add @deepseek-ai/dsh-sdk-client@0.1.5-rc.2 @deepseek-ai/dsh-sdk-protocol@0.1.5-rc.2
+pnpm add file:/path/to/AgentCensor/CensorFs/integrations/deepseek-harness
+# 按插件 package.json 的 peerDependencies 安装缺失项，所有 DSH 包保持同一版本
+pnpm add @deepseek-ai/dsh-llm@0.2.2-rc.1 @deepseek-ai/dsh-session@0.2.2-rc.1
 ```
 
 装完用入口探针确认可解析：`node -e "import(process.env.HOME + '/.dsh/profiles/<profile>/node_modules/@censorfs/deepseek-harness/src/index.js').then(() => console.log('ENTRY_IMPORT_OK'))"`。
@@ -150,7 +175,8 @@ pnpm add @deepseek-ai/dsh-sdk-client@0.1.5-rc.2 @deepseek-ai/dsh-sdk-protocol@0.
 ```bash
 export CENSORFS_SOCKET=/run/censorfs/control.sock     # CensorFS daemon socket
 export CENSORFS_COMMAND=/usr/local/bin/censorfs
-export CENSORFS_MOUNTER=/usr/local/bin/censorfs-mounter
+export CENSORFS_MOUNTER_BIN=/usr/libexec/censorfs/censorfs-mounter
+export CENSORFS_MOUNTER=/usr/libexec/censorfs/dsh-mounter
 export DSH_CENSORFS_CHILD_COMMAND=/usr/local/bin/dsh-jsonrpc-agent
 ```
 
@@ -195,14 +221,13 @@ export DSH_CENSORFS_CHILD_COMMAND=/usr/local/bin/dsh-jsonrpc-agent
 不依赖 Harness 安装的纯单元测试：
 
 ```bash
-cd integrations/deepseek-harness
-npm test
+(cd integrations/deepseek-harness && npm test)
 ```
 
 底层组装测试：
 
 ```bash
-cargo test --workspace --all-targets --locked
+cargo test -p 'censorfs*' --all-targets --locked
 ```
 
 openEuler 真机还需运行：
