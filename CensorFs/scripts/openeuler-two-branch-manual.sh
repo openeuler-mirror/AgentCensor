@@ -27,7 +27,7 @@ bin=${CENSORFS_BIN_DIR:-"$repo_root/target/release"}
 for program in censorfsd censorfsctl censorfs-mounter; do
   if [[ ! -x "$bin/$program" ]]; then
     echo "missing executable: $bin/$program" >&2
-    echo "build first with: cargo +1.82.0 build --workspace --release --locked" >&2
+    echo "build first with: cargo +1.96.0 build -p 'censorfs*' --release --locked" >&2
     exit 2
   fi
 done

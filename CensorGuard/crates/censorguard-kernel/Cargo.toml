@@ -12,6 +12,9 @@ censorguard-policy = { path = "../censorguard-policy" }
 libc.workspace = true
 thiserror.workspace = true
 
+[build-dependencies]
+cc = "1"
+
 [lints.rust]
 unsafe_code = "allow"
 

@@ -5,6 +5,6 @@ if [[ $# -gt 0 ]]; then
   printf 'Usage: bash scripts/test/rust.sh\n' >&2
   exit 2
 fi
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --locked --workspace --all-targets
+cargo fmt -p censorprivacy -p censorprivacy-runtime-sys -- --check
+cargo clippy --locked -p 'censorprivacy*' --all-targets --all-features -- -D warnings
+cargo test --locked -p 'censorprivacy*' --all-targets
