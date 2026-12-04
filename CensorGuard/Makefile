@@ -15,6 +15,7 @@ ARCH ?= $(shell uname -m)
 BPF_ARCH ?= $(shell uname -m | sed -e 's/x86_64/x86/' -e 's/aarch64/arm64/')
 VMLINUX_BTF ?= /sys/kernel/btf/vmlinux
 INSTALL ?= install
+RELEASE_DIR ?= target/release
 WITH_DSH ?= 1
 PNPM ?= pnpm
 
@@ -91,9 +92,9 @@ install: build bpf
 
 install-files:
 	$(INSTALL) -d -m 0755 "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(SBINDIR)"
-	$(INSTALL) -m 0755 target/release/censorguardd "$(DESTDIR)$(SBINDIR)/censorguardd"
-	$(INSTALL) -m 0755 target/release/censorguardctl "$(DESTDIR)$(BINDIR)/censorguardctl"
-	$(INSTALL) -m 0755 target/release/censorguard-grpc "$(DESTDIR)$(BINDIR)/censorguard-grpc"
+	$(INSTALL) -m 0755 "$(RELEASE_DIR)/censorguardd" "$(DESTDIR)$(SBINDIR)/censorguardd"
+	$(INSTALL) -m 0755 "$(RELEASE_DIR)/censorguardctl" "$(DESTDIR)$(BINDIR)/censorguardctl"
+	$(INSTALL) -m 0755 "$(RELEASE_DIR)/censorguard-grpc" "$(DESTDIR)$(BINDIR)/censorguard-grpc"
 	$(INSTALL) -d -m 0755 "$(DESTDIR)$(AGENTLIBDIR)"
 	$(INSTALL) -m 0644 bpf/enforce.bpf.o "$(DESTDIR)$(AGENTLIBDIR)/enforce.bpf.o"
 	$(INSTALL) -d -m 0750 "$(DESTDIR)$(SYSCONFDIR)"
@@ -111,6 +112,7 @@ install-files:
 	$(INSTALL) -d -m 0755 "$(DESTDIR)$(DOCDIR)" "$(DESTDIR)$(LICENSEDIR)"
 	$(INSTALL) -m 0644 README.md NOTICE "$(DESTDIR)$(DOCDIR)"
 	$(INSTALL) -m 0644 docs/*.md "$(DESTDIR)$(DOCDIR)"
+	$(INSTALL) -m 0644 config/policy.dsh-default.yaml "$(DESTDIR)$(DOCDIR)/policy.dsh-default.yaml"
 	$(INSTALL) -m 0644 LICENSE "$(DESTDIR)$(LICENSEDIR)/LICENSE"
 
 uninstall:
@@ -121,6 +123,7 @@ uninstall:
 	$(RM) "$(DESTDIR)$(SYSUSERSDIR)/censorguard.conf"
 	$(RM) "$(DESTDIR)$(TMPFILESDIR)/censorguard.conf"
 	$(RM) "$(DESTDIR)$(DOCDIR)/README.md" "$(DESTDIR)$(DOCDIR)/NOTICE"
+	$(RM) "$(DESTDIR)$(DOCDIR)/policy.dsh-default.yaml"
 	@for doc in docs/*.md; do \
 		$(RM) "$(DESTDIR)$(DOCDIR)/$${doc##*/}"; \
 	done
