@@ -71,6 +71,8 @@ cd AgentCensor-0.1.0
 
 包内包含四组件程序、Guard BPF 对象、Privacy 模型和 ONNX Runtime，支持相同的组件选项。当前包适用于 Linux x86_64、glibc ≥2.38，无需 Rust、Python 或模型导出。安装后回到源码仓库继续。
 
+源码和二进制包使用相同的运行权限：系统依赖、写入 `/usr`/`/etc`、启动 Guard/Scope 的内核采集或拦截，以及 FS 的 FUSE/namespace 挂载需要 root/sudo。二进制包省去的是编译与模型导出。管理员先部署服务并授权 DSH 用户访问 socket、按需执行 FS mounter；之后用该普通用户安装插件、启动 DSH 和 Privacy 网关。`dsh plugin add` 不会自动取得这些系统权限。二进制包内启动 FS 使用 `sudo bash scripts/start-fs.sh`，后续源码示例使用 `CensorFs/scripts/start-local.sh`。
+
 ### 本机启动与验证
 
 想通过 Web 快速体验，可[跳到第四步：接入 DSH](#dsh-setup)，接入前需确保所选本机服务已启动并就绪。

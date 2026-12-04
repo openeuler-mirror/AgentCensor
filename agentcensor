@@ -5,7 +5,7 @@ usage() {
   cat <<'EOF'
 用法  ./agentcensor [deps|build|install|doctor|package] [--scope] [--guard] [--private] [--fs]
       ./agentcensor dsh --help
-  build     检查并补齐构建依赖，使用仓库根目录的 Cargo.lock 构建 release（默认）
+  build     检查并补齐构建依赖，按各组件的 Cargo.lock 依次构建 release（默认）
   deps      检查并安装所选组件的系统依赖和 Rust 工具链
   install   完成构建并安装所选组件，同时准备 Privacy 的本地 CPU 模型
   package   构建并生成 dist/AgentCensor-0.1.0.tgz 本机二进制安装包

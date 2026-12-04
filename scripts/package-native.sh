@@ -26,6 +26,10 @@ glibc_min=$(
 ) || true
 [[ -n $glibc_min ]] || { echo '无法确定 glibc 要求；请安装 readelf（binutils）' >&2; exit 1; }
 printf 'AGENTCENSOR_ARCH=%s\nAGENTCENSOR_GLIBC_MIN=%s\n' "$arch" "$glibc_min" > "$bundle/release.env"
+source_commit=$(git -C "$root" rev-parse HEAD)
+printf 'AGENTCENSOR_SOURCE_COMMIT=%s\n' "$source_commit" >> "$bundle/release.env"
+if git -C "$root" diff --quiet HEAD --; then source_dirty=0; else source_dirty=1; fi
+printf 'AGENTCENSOR_SOURCE_DIRTY=%s\n' "$source_dirty" >> "$bundle/release.env"
 cat > "$bundle/README.md" <<EOF
 # AgentCensor 0.1.0 二进制安装包
 
@@ -42,7 +46,8 @@ Guard 需要 BPF LSM/BTF，Scope 文件观测需要 eBPF/tracefs，FS 需要 FUS
 \`\`\`
 
 默认安装四个组件。只安装运行依赖，不需要 Rust、Python、模型导出或源码仓库。
-系统依赖、系统目录写入和首次启动需要 root/sudo；安装不自动启动服务，不覆盖现有策略与 Privacy 配置。
+系统依赖、系统目录写入、Guard/Scope 的内核功能与 FS 挂载需要 root/sudo；安装不自动启动服务，不覆盖现有策略与 Privacy 配置。
+管理员完成服务部署和 socket/mounter 授权后，DSH 插件安装、DSH Web 和用户 Privacy 网关可用普通用户运行。二进制包不会绕过系统权限。
 程序位于 /usr/local/bin、/usr/bin 和 /usr/libexec，Guard daemon 位于 /usr/sbin。
 Privacy 已含 ONNX 模型和 CPU ONNX Runtime；不含任何用户密钥、会话或存储数据。
 
