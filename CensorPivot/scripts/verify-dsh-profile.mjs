@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Compose the shipped tarballs with the actual DSH CLI, in an isolated DSH_HOME.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -30,6 +30,12 @@ try {
       assert(readFileSync(join(source, 'lib/client.js')).length > 1000);
     }
   }
+  const cliArgs = ['--import', requireCli.resolve('tsx/esm'), 'apps/cli/src/bin.ts'];
+  const version = execFileSync(process.execPath, [...cliArgs, '--version'], { cwd: dsh, encoding: 'utf8' }).trim();
+  for (const name of ['@agentcensor/censorpivot', '@agentcensor/censorpivot-headless']) {
+    const manifest = JSON.parse(readFileSync(join(sources.get(name), 'package.json'), 'utf8'));
+    assert.equal(manifest.engines.dsh, version, name);
+  }
   for (const profile of ['web', 'headless']) {
     const dir = join(work, 'home/profiles', profile);
     const modules = join(dir, 'node_modules');
@@ -48,10 +54,12 @@ try {
     const bundles = ['@deepseek-ai/dsh-base', profile === 'web' ? '@deepseek-ai/dsh-web-app' : '@deepseek-ai/dsh-headless',
       profile === 'web' ? '@agentcensor/censorpivot' : '@agentcensor/censorpivot-headless'];
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ private: true, dependencies, dsh: { profile: { bundles } } }));
-    const dump = execFileSync(process.execPath, ['--import', requireCli.resolve('tsx/esm'), 'apps/cli/src/bin.ts', '--profile', profile, '--dump-config'],
+    const result = spawnSync(process.execPath, [...cliArgs, '--profile', profile, '--dump-config'],
       { cwd: dsh, encoding: 'utf8', env: { ...process.env, DSH_HOME: join(work, 'home') }, timeout: 30000 });
-    writeFileSync(join(work, `${profile}.yaml`), dump);
-    assert(!/patch: entry .+ not found/.test(dump), dump);
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stderr + result.stdout, /patch: entry .+ not found/);
+    const dump = result.stdout;
     const entries = yaml.load(dump, { schema });
     const byId = new Map(entries.map(entry => [entry.id, entry]));
     if (profile === 'web') {
@@ -71,6 +79,6 @@ try {
       assert(!byId.has('censorguard-bootstrap'));
       assert(byId.has('censorscope-host'));
     }
-    console.log(`PASS shipped ${profile} composition with the current DSH CLI`);
+    console.log(`PASS shipped ${profile} composition with DSH ${version}`);
   }
 } finally { rmSync(work, { recursive: true, force: true }); }

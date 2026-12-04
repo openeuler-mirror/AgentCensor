@@ -65,16 +65,23 @@ resolve_dsh_command() {
 for command in node pnpm tar; do
   command -v "$command" >/dev/null || fail "$command is required"
 done
+node -e 'const [a,b]=process.versions.node.split(".").map(Number); if(a<24||(a===24&&b<9)) process.exit(1)' || fail "Node 24.9+ is required"
 resolve_dsh_command
+expected_version=$(node -p 'require(process.argv[1]).engines.dsh' "$root/plugins/dsh-censorpivot/package.json")
+# pnpm's source launcher may print a script banner before the CLI output.
+if ! "${dsh_command[@]}" --version | grep -Fx "$expected_version" >/dev/null; then
+  fail "CensorPivot requires DeepSeek Harness $expected_version" \
+    "select the matching dsh executable with DSH_BIN or checkout dsh-v$expected_version under DSH_ROOT"
+fi
 mkdir -p "$dsh_home"
 dsh_home=$(cd "$dsh_home" && pwd -P)
+export DSH_HOME="$dsh_home"
 mkdir -p "$package_dir"
 package_dir=$(cd "$package_dir" && pwd -P)
 if [[ -n ${DSH_PNPM_STORE_DIR:-} ]]; then
   mkdir -p "$DSH_PNPM_STORE_DIR"
   pnpm_store_args=(--store-dir "$DSH_PNPM_STORE_DIR")
 fi
-node -e 'const [a,b]=process.versions.node.split(".").map(Number); if(a<24||(a===24&&b<9)) process.exit(1)' || fail "Node 24.9+ is required"
 
 if [[ $(id -u) -ne 0 ]]; then
   getent group censorpivot >/dev/null 2>&1 || fail \
@@ -171,7 +178,7 @@ const pkg = JSON.parse(fs.readFileSync(file, 'utf8'))
 process.exit(pkg.dependencies?.[name] ? 0 : 1)
 NODE
     then
-      pnpm --dir "$profile_dir" "${pnpm_store_args[@]}" remove --ignore-scripts "$package_name"
+      pnpm --dir "$profile_dir" "${pnpm_store_args[@]}" remove --config.ignore-scripts=true "$package_name"
     fi
   done
   pnpm --dir "$profile_dir" "${pnpm_store_args[@]}" \
@@ -188,7 +195,7 @@ const pkg = JSON.parse(fs.readFileSync(file, 'utf8'))
 process.exit(pkg.dependencies?.[name] ? 0 : 1)
 NODE
   then
-    pnpm --dir "$profile_dir" "${pnpm_store_args[@]}" remove --ignore-scripts "$package_name"
+    pnpm --dir "$profile_dir" "${pnpm_store_args[@]}" remove --config.ignore-scripts=true "$package_name"
   fi
   "${dsh_command[@]}" plugin --profile "$profile" add "${pnpm_store_args[@]}" \
     --force --ignore-scripts "$archive"
@@ -239,6 +246,8 @@ mkdir -p "$bin_dir"
 bin_dir=$(cd "$bin_dir" && pwd -P)
 install -m 0755 "$censorfs_root/integrations/deepseek-harness/bin/dsh-jsonrpc-agent" \
   "$bin_dir/dsh-jsonrpc-agent"
+install -m 0644 "$censorfs_root/integrations/deepseek-harness/src/fuse-child.patch.yml" \
+  "$bin_dir/dsh-jsonrpc-agent.patch.yml"
 
 node - "$dsh_home" <<'NODE'
 const fs = require('node:fs')

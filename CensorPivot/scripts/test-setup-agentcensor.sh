@@ -190,6 +190,8 @@ setup_dir=$2
 require_root() { :; }
 ensure_fuse() { :; }
 ensure_securityfs() { :; }
+# The ordering fixture must not probe or stop native services on the test host.
+stop_existing_services() { :; }
 systemctl() { return 1; }
 '''
     failed = common + 'check_environment() { return 1; }; run_stack'
