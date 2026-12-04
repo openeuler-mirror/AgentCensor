@@ -282,6 +282,56 @@ sudo /usr/sbin/censorscoped stop
 sudo CensorPivot/scripts/install-agentcensor.sh start
 ```
 
+反过来，按根 README 体验四个独立组件时，先停止旧统一部署，避免 supervisor 重复启动 FS 并在子组件失败后反复关闭 Guard：
+
+```bash
+sudo systemctl disable --now censorpivot.service agentcensord.service
+```
+
+这只停止旧编排服务，不删除配置、策略和存储。然后按 README 依次启动 Scope、Guard、Privacy、FS。旧统一服务会清理共享运行目录；若独立 FS 此前已同时运行，进程可能仍在但 socket 已消失，此时执行 `sudo systemctl restart censorfsd`，再用 README 的 `CensorFs/scripts/start-local.sh` 等待就绪，已有分支存储会被复用。若继续使用 Pivot，则修复统一配置并由 supervisor 启动全部组件，勿同时启动独立服务。
+
+### CensorScope `stale pid` 或 `Query is not read-only`
+
+`stale pid` 表示 PID 文件引用的进程已不存在，`start` 会保留现场并拒绝覆盖。先确认 `agentcensord` 已停止，不会立即重建 PID，再检查进程与监听：
+
+```bash
+sudo systemctl is-active agentcensord.service
+sudo /usr/local/bin/censorscoped status
+sudo pgrep -a -x censorscoped
+sudo ss -xlpn | rg '/run/censorscope/'
+```
+
+仅在统一服务未运行、无 Scope 进程且无上述 socket 监听时，对默认运行目录执行：
+
+```bash
+sudo rm -f /run/censorscope/censorscoped.pid \
+  /run/censorscope/censorscoped.sock /run/censorscope/external-events.sock
+sudo /usr/local/bin/censorscoped start
+sudo /usr/local/bin/censorscopectl doctor
+```
+
+自定义配置时，以配置中的 `pid_file`、`socket_path` 和外部事件 socket 为准，不删除数据库或 spool。启动失败时查看配置的 `log_path`，默认是 `/var/log/censorscope/censorscoped.log`。
+
+已有数据上出现 `open_sqlite_storage: Query is not read-only`，还需检查 daemon 版本。该提示也可能来自旧程序不支持当前 schema，并不表示应该将数据库改成只读。本机复现是旧 `/usr/sbin/censorscoped` 读取 schema v5 数据库失败；使用最新 `/usr/local/bin/censorscoped` 可直接打开，历史 trace 保留。
+
+继续使用 Pivot 时，核对 `/etc/agentcensor/censord.json` 中 `censorscope.daemon`、`censorscope.control` 是否仍指向旧 `/usr/sbin`、`/usr/bin`；需要与统一安装后的 `/usr/local/bin/censorscoped`、`/usr/local/bin/censorscopectl` 对齐。修改前保留原配置，勿通过删除数据库规避版本问题。
+
+### Guard 启动后没有 socket
+
+先查看 `journalctl -u censorguardd -u agentcensord -n 30 --no-pager`。`systemctl start` 返回成功也可能表示 `ExecCondition` 跳过启动，需继续检查 `systemctl status censorguardd` 和 `censorguardctl doctor`。
+
+提示 `Guard is managed by agentcensord.service` 时，使用统一实例的配置检查；若统一服务正在因 Scope 或 FS 错误重启，先修复整个统一服务，或按上一节切换为独立部署。
+
+旧统一服务退出后可能移除 `/run/censorguard`。旧版独立 unit 的挂载沙箱会因此在运行 daemon 前失败，日志为 `Failed to set up mount namespacing: /run/censorguard: No such file or directory`。临时恢复：
+
+```bash
+sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/censorguard.conf
+sudo systemctl start censorguardd
+sudo /usr/bin/censorguardctl doctor
+```
+
+新版 unit 在确认无统一服务运行后准备该目录，并等待控制面就绪。已有安装可重新执行 `./agentcensor install --guard` 更新 unit，策略与配置会保留。
+
 ### `socket parent must be owned by uid 0 and not writable by group/other`
 
 CensorGuard 会拒绝在组或其他用户可写的目录中创建安全控制 socket。使用最新版安装器重新

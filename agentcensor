@@ -18,16 +18,16 @@ EOF
 }
 fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+if [[ ${1:-} == dsh ]]; then
+  shift
+  exec bash "$root/scripts/dsh.sh" "$@"
+fi
 if [[ -f $root/release.env ]]; then
   exec bash "$root/scripts/install-binary.sh" "$@"
 fi
 if [[ ${1:-} == package ]]; then
   shift
   exec bash "$root/scripts/package-native.sh" "$@"
-fi
-if [[ ${1:-} == dsh ]]; then
-  shift
-  exec bash "$root/scripts/dsh.sh" "$@"
 fi
 guard_btf=$(realpath -m -- "${VMLINUX_BTF:-/sys/kernel/btf/vmlinux}")
 action=build

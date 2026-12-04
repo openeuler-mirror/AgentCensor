@@ -69,7 +69,7 @@ cd AgentCensor-0.1.0
 ./agentcensor install
 ```
 
-包内包含四组件程序、Guard BPF 对象、Privacy 模型和 ONNX Runtime，支持相同的组件选项。当前包适用于 Linux x86_64、glibc ≥2.38，无需 Rust、Python 或模型导出。安装后回到源码仓库继续。
+包内包含四组件程序、Guard BPF 对象、Privacy 模型、ONNX Runtime 和 DSH 接入脚本，支持相同的组件选项。当前包适用于 Linux x86_64、glibc ≥2.38，无需 Rust、Python 或模型导出。安装后可留在解压目录继续，不需要 AgentCensor 源码仓库；第四步的插件包需单独下载。
 
 源码和二进制包使用相同的运行权限：系统依赖、写入 `/usr`/`/etc`、启动 Guard/Scope 的内核采集或拦截，以及 FS 的 FUSE/namespace 挂载需要 root/sudo。二进制包省去的是编译与模型导出。管理员先部署服务并授权 DSH 用户访问 socket、按需执行 FS mounter；之后用该普通用户安装插件、启动 DSH 和 Privacy 网关。`dsh plugin add` 不会自动取得这些系统权限。二进制包内启动 FS 使用 `sudo bash scripts/start-fs.sh`，后续源码示例使用 `CensorFs/scripts/start-local.sh`。
 
@@ -77,7 +77,15 @@ cd AgentCensor-0.1.0
 
 想通过 Web 快速体验，可[跳到第四步：接入 DSH](#dsh-setup)，接入前需确保所选本机服务已启动并就绪。
 
-以下命令从仓库根目录执行，各组件均可独立使用。已有 `agentcensord` 管理的服务应复用现有实例，具体命令见对应组件文档。
+以下命令从仓库根目录执行，各组件均可独立使用。二进制包用户可在解压目录执行，FS 脚本路径见下方说明。已有 `agentcensord` 管理的服务应复用现有实例，具体命令见对应组件文档。
+
+若机器曾部署 Pivot 统一服务，先执行 `sudo systemctl status agentcensord --no-pager`。统一服务与下面的独立部署二选一；明确改用本节独立部署时，先停止并取消旧服务的开机启动：
+
+```bash
+sudo systemctl disable --now censorpivot.service agentcensord.service
+```
+
+统一服务若在重启循环中，不要继续单独启动组件，先查看 `journalctl -u agentcensord -n 50`。旧配置可能仍引用 `/usr/sbin/censorscoped`，本节统一安装使用 `/usr/local/bin/censorscoped`，勿混用不同版本。若已有独立 FS 同时运行，停止旧统一服务后需执行 `sudo systemctl restart censorfsd` 恢复可能被清理的共享 socket，再按下方脚本等待就绪。
 
 #### CensorScope · 旁路观测
 
@@ -93,6 +101,8 @@ sudo /usr/local/bin/censorscoped status
 ```bash
 sudo /usr/local/bin/censorscoped start
 ```
+
+若状态为 `stale`，先确认旧 supervisor 已停止且无 Scope 进程、socket 监听，再清理残留并启动。具体检查与命令见 [Scope 启动故障排查](docs/zh/user_guide/deployment_guide/deployment.md#censorscope-stale-pid-或-query-is-not-read-only)。`start` 成功后再执行下方检查。
 
 检查服务并跟踪当前 shell：
 
@@ -113,6 +123,8 @@ sudo /usr/local/bin/censorscopectl trace-list
 sudo systemctl start censorguardd
 sudo /usr/bin/censorguardctl doctor
 ```
+
+若没有 socket，查看 `sudo journalctl -u censorguardd -u agentcensord -n 30 --no-pager`。提示由 `agentcensord` 管理时，按本节开头选择部署方式；旧版 unit 若因 `/run/censorguard` 缺失而跳过启动，先执行 `sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/censorguard.conf` 再启动。
 
 验证一条允许命令和一条拒绝命令：
 
@@ -155,6 +167,8 @@ sudo /usr/local/bin/censorfs --socket /run/censorfs/control.sock branch-list
 PATH="/usr/local/bin:$PATH" bash CensorFs/scripts/demo-two-branch-isolation.sh
 ```
 
+二进制包内对应的两个脚本为 `scripts/start-fs.sh` 和 `scripts/demo-two-branch-isolation.sh`，替换上述脚本路径即可。
+
 <a id="deepseek-harness"></a>
 <a id="dsh-setup"></a>
 <a id="安装-deepseek-harness"></a>
@@ -163,9 +177,9 @@ PATH="/usr/local/bin:$PATH" bash CensorFs/scripts/demo-two-branch-isolation.sh
 
 ### 4. 接入 DSH
 
-准备 Node.js ≥24.9 和 pnpm 11.28.5，以已获本机服务访问权限的用户操作。下面三种方式任选一种，各节命令均从 AgentCensor 仓库根目录开始。
+准备 Node.js ≥24.9 和 pnpm 11.28.5，以已获本机服务访问权限的用户操作。下面三种方式任选一种，各节命令均从 AgentCensor 仓库根目录或 `AgentCensor-0.1.0` 二进制解压目录开始。
 
-将四个插件包与 `SHA256SUMS` 放到 `dist/dsh/`：
+先将以下四个插件包与 [SHA256SUMS](dist/dsh/SHA256SUMS) 单独下载到当前目录下的 `dist/dsh/`（可先执行 `mkdir -p dist/dsh`）。本机二进制包不包含这四个插件包。
 
 | 组件 | 插件包 |
 | --- | --- |
@@ -175,7 +189,9 @@ PATH="/usr/local/bin:$PATH" bash CensorFs/scripts/demo-two-branch-isolation.sh
 | CensorFS | [censorfs-deepseek-harness-0.2.3.tgz](dist/dsh/censorfs-deepseek-harness-0.2.3.tgz) |
 
 ```bash
-(cd dist/dsh && sha256sum -c SHA256SUMS)
+agentcensor_dir="$PWD"
+plugin_dir="$agentcensor_dir/dist/dsh"
+(cd "$plugin_dir" && sha256sum -c SHA256SUMS)
 sudo /usr/bin/censorguardctl policy apply --policy censorguard-dsh-default \
   --file /usr/share/doc/censorguard/policy.dsh-default.yaml
 ```
@@ -184,10 +200,10 @@ sudo /usr/bin/censorguardctl policy apply --policy censorguard-dsh-default \
 
 #### 方式一：从 DSH 源码运行（推荐）
 
-安装 DSH：按 [DSH 官方源码运行说明](https://github.com/deepseek-ai/deepseek-harness#run-from-source)构建，从 AgentCensor 仓库根目录执行：
+安装 DSH：按 [DSH 官方源码运行说明](https://github.com/deepseek-ai/deepseek-harness#run-from-source)构建，从 AgentCensor 仓库根目录或二进制解压目录执行：
 
 ```bash
-agentcensor_repo="$PWD"
+agentcensor_dir="$PWD"
 cd ..
 git clone --branch dsh-v0.2.2-rc.1 https://github.com/deepseek-ai/deepseek-harness.git
 cd deepseek-harness
@@ -195,29 +211,32 @@ pnpm install
 pnpm run build
 ```
 
-安装插件并启动：在同一终端、DSH 源码目录中继续执行：
+安装插件并启动：在同一终端、上一步进入的 `deepseek-harness` 源码根目录中继续执行。`pnpm dsh` 调用该目录的脚本，在 AgentCensor 目录执行会提示 `Command "dsh" not found`。
 
 ```bash
 export DSH_HOME="$HOME/.dsh-agentcensor"
-plugin_dir="$agentcensor_repo/dist/dsh"
+plugin_dir="$agentcensor_dir/dist/dsh"
 pnpm dsh plugin --profile web add --ignore-scripts "$plugin_dir/"*.tgz
 pnpm dsh plugin --profile headless add \
   "$plugin_dir/censorscope-dsh-0.1.8.tgz" \
   "$plugin_dir/dsh-censorprivacy-0.3.2.tgz" \
   "$plugin_dir/censorfs-deepseek-harness-0.2.3.tgz"
-source "$agentcensor_repo/scripts/dsh-env.sh"
+source "$agentcensor_dir/scripts/dsh-env.sh"
 pnpm dsh web
 ```
 
-以后在 DSH 源码目录启动，先加载环境，再运行 Web：
+以后从 AgentCensor 仓库根目录或二进制解压目录开始，加载环境并切换到旁边的 DSH 源码目录启动：
 
 ```bash
 export DSH_HOME="$HOME/.dsh-agentcensor"
-source ../AgentCensor/scripts/dsh-env.sh
+source scripts/dsh-env.sh
+cd ../deepseek-harness
 pnpm dsh web
 ```
 
 #### 方式二：通过官方 npm 包运行
+
+使用 [DSH 官方 npm 入口](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)，在 AgentCensor 仓库根目录或二进制解压目录执行，不需要切换到 DSH 源码目录：
 
 ```bash
 export DSH_HOME="$HOME/.dsh-agentcensor"
@@ -231,7 +250,7 @@ source scripts/dsh-env.sh
 npx @deepseek-ai/dsh@0.2.2-rc.1 web
 ```
 
-以后在 AgentCensor 仓库根目录启动：
+以后在 AgentCensor 仓库根目录或二进制解压目录启动：
 
 ```bash
 export DSH_HOME="$HOME/.dsh-agentcensor"
@@ -241,7 +260,7 @@ npx @deepseek-ai/dsh@0.2.2-rc.1 web
 
 #### 方式三：使用 AgentCensor 封装脚本
 
-脚本准备 npm 版 DSH 和 pnpm、安装插件、加载运行环境并打开 Web：
+在 AgentCensor 仓库根目录或二进制解压目录执行，脚本准备 npm 版 DSH 和 pnpm、安装插件、加载运行环境并打开 Web：
 
 ```bash
 export DSH_HOME="$HOME/.dsh-agentcensor"

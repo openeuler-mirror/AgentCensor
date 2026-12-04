@@ -5,6 +5,7 @@ fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
 usage() {
   echo '用法：./agentcensor [install|deps|doctor] [--scope] [--guard] [--private] [--fs]'
   echo '默认安装四个预构建组件；仅需运行依赖，不编译、不导出模型。可用 DESTDIR 暂存安装。'
+  echo 'DSH 接入：./agentcensor dsh --help（插件包需单独下载）。'
 }
 action=install
 case ${1:-} in install|deps|doctor) action=$1; shift ;; esac

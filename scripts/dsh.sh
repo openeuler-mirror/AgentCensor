@@ -5,7 +5,7 @@ usage() {
   cat <<'EOF'
 用法
   ./agentcensor dsh 插件包目录 [--scope] [--guard] [--private] [--fs]
-  ./agentcensor dsh pack [输出目录]
+  ./agentcensor dsh pack [输出目录]（仅源码仓库）
   ./agentcensor dsh add 插件包目录 [组件选项]
   ./agentcensor dsh web [-- DSH Web 参数]
   ./agentcensor dsh web --privacy [-- --port 3081]
@@ -22,6 +22,7 @@ fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
 if [[ $1 == pack ]]; then
   shift
   [[ $# -le 1 ]] || fail 'pack 只接收一个输出目录'
+  [[ -f $(dirname -- "${BASH_SOURCE[0]}")/package-dsh-plugins.mjs ]] || fail '插件打包需要源码仓库；本机二进制包请使用单独下载的插件 .tgz'
   exec node "$(dirname -- "${BASH_SOURCE[0]}")/package-dsh-plugins.mjs" "$@"
 fi
 action=install-and-open

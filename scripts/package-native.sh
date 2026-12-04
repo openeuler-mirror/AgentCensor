@@ -16,8 +16,9 @@ for component in fs guard privacy scope; do
   DESTDIR="$bundle/payload/$component" "$root/agentcensor" install "--$component"
 done
 install -m755 "$root/agentcensor" "$bundle/agentcensor"
-install -m644 "$root/scripts/"{install-binary.sh,install-native.sh} "$bundle/scripts/"
+install -m644 "$root/scripts/"{install-binary.sh,install-native.sh,dsh.sh,dsh-env.sh} "$bundle/scripts/"
 install -m644 "$root/CensorFs/scripts/start-local.sh" "$bundle/scripts/start-fs.sh"
+install -m644 "$root/CensorFs/scripts/demo-two-branch-isolation.sh" "$bundle/scripts/"
 install -m644 "$root/LICENSE" "$bundle/LICENSE"
 arch=$(uname -m)
 glibc_min=$(
@@ -52,6 +53,7 @@ Guard 需要 BPF LSM/BTF，Scope 文件观测需要 eBPF/tracefs，FS 需要 FUS
 Privacy 已含 ONNX 模型和 CPU ONNX Runtime；不含任何用户密钥、会话或存储数据。
 
 独立部署的首次启动与检查（已有 agentcensord 管理时复用统一实例）：
+曾使用 Pivot 且决定改为独立部署时，先执行 \`sudo systemctl disable --now censorpivot.service agentcensord.service\`，避免两个入口同时启动相同组件。
 
 \`\`\`bash
 sudo /usr/local/bin/censorscoped init
@@ -63,11 +65,39 @@ sudo /usr/bin/censorguardctl doctor
 /usr/local/bin/censorprivacy init
 /usr/local/bin/censorprivacy start
 sudo bash scripts/start-fs.sh
+PATH="/usr/local/bin:\$PATH" bash scripts/demo-two-branch-isolation.sh
 \`\`\`
+
+Scope 显示 stale PID 时，先确认旧 supervisor 与 Scope 进程均已退出、socket 无监听，再清理配置指定的运行文件；保留 SQLite 数据库。
+Guard 没有 socket 时查看 \`journalctl -u censorguardd -u agentcensord -n 30\`，确认未被旧统一服务反复启停。
 
 Guard 的 DSH 策略示例安装在 /usr/share/doc/censorguard/policy.dsh-default.yaml。
 DSH 插件另行安装；普通用户连接服务前需由管理员授予 socket 访问和 FS mounter 权限。
-完整步骤见源码仓库 README 和各组件指南。
+
+## 接入 DSH（官方 npm 方式）
+
+先安装 Node.js >=24.9 和 pnpm 11.28.5，将四个 DSH 插件包及 SHA256SUMS 单独下载到本目录下的 dist/dsh/。
+本包已包含 DSH 接入脚本，不需要 AgentCensor 源码仓库。以下命令在本解压目录执行：
+
+\`\`\`bash
+export DSH_HOME="\$HOME/.dsh-agentcensor"
+plugin_dir="\$PWD/dist/dsh"
+(cd "\$plugin_dir" && sha256sum -c SHA256SUMS)
+sudo /usr/bin/censorguardctl policy apply --policy censorguard-dsh-default \\
+  --file /usr/share/doc/censorguard/policy.dsh-default.yaml
+npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile web add --ignore-scripts "\$plugin_dir/"*.tgz
+npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile headless add \\
+  "\$plugin_dir/censorscope-dsh-0.1.8.tgz" \\
+  "\$plugin_dir/dsh-censorprivacy-0.3.2.tgz" \\
+  "\$plugin_dir/censorfs-deepseek-harness-0.2.3.tgz"
+source scripts/dsh-env.sh
+npx @deepseek-ai/dsh@0.2.2-rc.1 web
+\`\`\`
+
+以后在本目录运行 \`export DSH_HOME="\$HOME/.dsh-agentcensor"\`，再执行 \`./agentcensor dsh web\`。
+也可用 \`./agentcensor dsh dist/dsh\` 一次完成插件安装和 Web 启动。
+\`pnpm dsh\` 只用于已构建的 deepseek-harness 源码根目录，不能在本解压目录运行。
+DSH 源码安装步骤见项目 README 的第四步。
 EOF
 archive=AgentCensor-0.1.0.tgz
 tar -C "$work" -czf "$work/$archive" AgentCensor-0.1.0
