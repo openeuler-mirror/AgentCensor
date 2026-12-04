@@ -46,7 +46,7 @@ fn secrets_and_secret_label_descendants_never_restore_or_compute() {
             &cap,
             1,
             Operation::Sum,
-            &[secret.clone()],
+            std::slice::from_ref(&secret),
             &json!({})
         ),
         Err(Error::VaultDenied)
@@ -226,7 +226,7 @@ fn expiry_and_epoch_remove_authority_without_declassifying_credentials() {
         &cap,
         1,
         Operation::Sum,
-        &[reference.clone()],
+        std::slice::from_ref(&reference),
         &json!({}),
     )
     .unwrap()

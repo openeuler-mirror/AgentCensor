@@ -18,7 +18,7 @@ use censorguard_common::protocol::{
 use std::collections::HashSet;
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -619,10 +619,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     Ok(())
 }
-
-// Silence unused-import lint when the path is only used in doc comments.
-#[allow(dead_code)]
-fn doc_path_anchor(_: &Path) {}
 
 #[cfg(test)]
 mod tests {

@@ -124,7 +124,7 @@ impl<'a> Lexer<'a> {
             if text.chars().count() != 1 {
                 return Err(Error::TlsBlocked);
             }
-            bytes.extend(std::iter::repeat(start..self.index).take(text.len()));
+            bytes.extend(std::iter::repeat_n(start..self.index, text.len()));
             value.push_str(&text);
         }
         self.index += 1;

@@ -72,17 +72,15 @@ mod tests {
     use crate::contract::PROTOCOL_VERSION;
 
     #[test]
-    fn frame_round_trip() {
+    fn frame_round_trip() -> Result<(), ContractError> {
         let frame = EventFrame::Hello(HelloFrame {
             protocol_version: PROTOCOL_VERSION,
             producer: "test".into(),
             instance_id: "instance".into(),
         });
         let mut bytes = Vec::new();
-        write_frame(&mut bytes, &frame).expect("write frame");
-        assert_eq!(
-            read_frame(bytes.as_slice()).expect("read frame"),
-            Some(frame)
-        );
+        write_frame(&mut bytes, &frame)?;
+        assert_eq!(read_frame(bytes.as_slice())?, Some(frame));
+        Ok(())
     }
 }
