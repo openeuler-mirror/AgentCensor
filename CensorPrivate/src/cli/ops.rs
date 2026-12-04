@@ -24,11 +24,18 @@ fn location() -> Option<(PathBuf, PathBuf)> {
     if installed.join("scripts/ops/entry.sh").is_file() {
         return Some((installed, bin));
     }
-    let source = bin.parent()?.parent()?;
-    if source.join("Cargo.toml").is_file() && source.join("scripts/ops/entry.sh").is_file() {
-        return Some((source.to_path_buf(), bin));
+    // A product build may place release binaries outside the checkout.
+    if option_env!("CARGO_TARGET_DIR").is_some_and(|target| bin.starts_with(target)) {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if source.join("scripts/ops/entry.sh").is_file() {
+            return Some((source, bin));
+        }
     }
-    None
+    let root = bin.parent()?.parent()?;
+    [root.join("CensorPrivate"), root.to_owned()]
+        .into_iter()
+        .find(|source| source.join("scripts/ops/entry.sh").is_file())
+        .map(|source| (source, bin))
 }
 
 // Replace this process so signals and exit codes keep the shell launcher's behavior.
