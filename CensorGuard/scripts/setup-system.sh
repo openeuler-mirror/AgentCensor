@@ -18,6 +18,10 @@ done
 [[ -r /sys/kernel/btf/vmlinux ]] || { printf 'Kernel BTF is unavailable.\n' >&2; exit 2; }
 grep -qw bpf /sys/kernel/security/lsm || { printf 'Enable BPF LSM in the kernel boot parameters first.\n' >&2; exit 2; }
 systemctl show --property=Version >/dev/null
+if systemctl is-active --quiet agentcensord.service; then
+    printf 'Guard is managed by agentcensord.service; use the CensorPivot deployment workflow.\n' >&2
+    exit 1
+fi
 config_path=/etc/censorguard/base.yaml
 if [[ ! -e ${config_path} ]]; then config_path="${repo_dir}/config/base.yaml"; fi
 # Reject an obsolete/invalid public configuration before interrupting an existing service.

@@ -175,7 +175,11 @@ fn doctor(
                 format!("healthy={:?}", response.hooks_healthy),
             );
         }
-        Err(error) => check("daemon", false, error.to_string()),
+        Err(error) => check(
+            "daemon",
+            false,
+            format!("{}: {error}", config.control_socket.display()),
+        ),
     }
     let mut channels = vec![
         ("events", &config.event_socket),
@@ -187,7 +191,7 @@ fn doctor(
     for (name, path) in channels {
         match UnixStream::connect(path) {
             Ok(_) => check(name, true, path.display().to_string()),
-            Err(error) => check(name, false, error.to_string()),
+            Err(error) => check(name, false, format!("{}: {error}", path.display())),
         }
     }
     check(

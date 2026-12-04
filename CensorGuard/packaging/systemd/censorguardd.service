@@ -2,19 +2,20 @@
 Description=Censorguard eBPF security enforcement daemon
 Documentation=file:/usr/share/doc/censorguard/README.md
 Wants=network-online.target
-After=network-online.target
+After=network-online.target agentcensord.service
 ConditionPathExists=/sys/kernel/btf/vmlinux
 
 [Service]
 Type=exec
 User=root
 Group=censorguard
-RuntimeDirectory=censorguard
-RuntimeDirectoryMode=0750
 StateDirectory=censorguard
 StateDirectoryMode=0750
 UMask=0027
 
+# tmpfiles supplies /run/censorguard. Its socket files belong to the daemon
+# holding the instance lock, including when started by agentcensord.
+ExecCondition=/bin/sh -c 'if /usr/bin/systemctl --quiet is-active agentcensord.service; then echo "Guard is managed by agentcensord.service; check it with censorguardctl --config /etc/censorguard/agentcensor.yaml doctor" >&2; exit 1; fi'
 ExecStart=/usr/sbin/censorguardd launch --config /etc/censorguard/base.yaml
 ExecReload=/bin/kill -HUP $MAINPID
 

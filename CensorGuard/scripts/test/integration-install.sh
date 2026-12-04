@@ -87,6 +87,7 @@ systemd-tmpfiles --create --graceful --root="${stage}" \
 # Add minimal verifier-only fixtures so --root checks this unit instead of the host installation.
 install -d -m 0755 "${stage}/bin"
 install -m 0755 /bin/kill "${stage}/bin/kill"
+install -m 0755 /bin/sh "${stage}/bin/sh"
 for target in basic.target multi-user.target network-online.target shutdown.target sysinit.target; do
     printf '[Unit]\nDefaultDependencies=no\n' \
         >"${stage}/usr/lib/systemd/system/${target}"

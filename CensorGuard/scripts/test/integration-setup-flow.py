@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory(prefix='cg-setup-flow-') as temporary:
         path.chmod(0o755)
 
     script(tools / 'systemctl', '''printf 'systemctl %s\n' "$*" >>"$CG_TEST_LOG"
+if [[ "$1" == is-active ]]; then [[ "${CG_TEST_PIVOT_ACTIVE:-0}" == 1 ]]; exit; fi
 if [[ "$*" == *LoadState* ]]; then printf 'loaded\n'; fi
 ''')
     for tool in ('make', 'systemd-sysusers', 'systemd-tmpfiles', 'journalctl', 'sleep'):
@@ -62,6 +63,11 @@ fi
     assert 'config-check' in calls
     assert not any(' stop ' in call or call.startswith('make ') for call in calls), calls
     print('PASS invalid configuration cannot stop the existing service')
+
+    result, calls = run(CG_TEST_PIVOT_ACTIVE='1')
+    assert result.returncode != 0 and 'managed by agentcensord.service' in result.stderr
+    assert 'config-check' not in calls
+    assert not any(' stop ' in call or call.startswith('make ') for call in calls), calls
 
     result, calls = run()
     assert result.returncode == 0, result.stdout + result.stderr
