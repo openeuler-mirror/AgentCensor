@@ -49,7 +49,7 @@ attach 失败则 DSH 启动失败)。
 | `src/runtime` | attach 客户端、心跳守护、保护状态机（内部模块，供 bootstrap/host 复用） |
 | `src/bootstrap` | Cordis 入口（`@censorguard/dsh/bootstrap` 子路径），最先激活，attach 后提供 `censorguardReady` 服务 |
 | `src/host` | gRPC 桥（`@censorguard/dsh/host` 子路径）：在 webServer 上挂载 `/censorguard-read`（trust fence 放行即可读）与 `/censorguard-admin`（仅 loopback）两条 RPC 前缀路由；审计事件流有界缓存 |
-| `src/ui` + `src/client` | 浏览器半（裸包名 `@censorguard/dsh` entry + `./client` 导出）：安全策略设置页 + "安全拦截审计"页签 |
+| `src/ui` + `src/client` | 浏览器半（裸包名 `@censorguard/dsh` entry + `./client` 导出）：安全策略设置页 + "安全"页签 |
 | `cordis.patch.yml` | 插件行与依赖闸门（`dsh.bundle` 声明，`dsh plugin add` 后自动进入层列表） |
 
 > 为什么 UI entry 用裸包名而 bootstrap/host 用子路径：client-modules 对 entry
@@ -150,10 +150,12 @@ WebUI 只读——写请求在 RPC 通道层就被拒绝(403)。
 
 ### 4.2 WebUI:安全拦截审计页签
 
-会话视图的第三个页签"安全拦截审计"(对话、轨迹之后):
+会话视图的"安全"页签；四个组件齐备时依次为"观测、安全、隐私、回滚":
 
-- 实时滚动被拦截/被审计的事件(FILE/EXEC/NET/GUARD),可按类型、
+- 默认只展示 DENY（拒绝）事件(FILE/EXEC/NET/GUARD)，重置也恢复 DENY；可按类型、
   允许/拒绝过滤,点击条目看完整详情(pid/comm/目标/参数/规则版本)。
+- 切换 ALLOW 或全部结果后点击“查找”应用；页面提示放行事件量大，短时峰值可能导致审计订阅队列溢出、丢失事件。
+  筛选只影响展示，后台仍采集完整审计，缺口提示始终保留。
 - 顶部状态条:流状态(live/reconnecting)、已丢失事件数、缓存淘汰数、
   daemon boot ID。
 - 缺口诚实展示:daemon 侧丢失(`dropped_before`)、断线期间丢失

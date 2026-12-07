@@ -6,7 +6,7 @@
 //
 // 注册两个 slot:
 //   - settings.section/security (安全策略设置页)
-//   - conversation.view/security-audit order=20 (审计会话页签,
+//   - conversation.view/security-audit order=16 (安全会话页签,
 //     位于 chat(0)/trajectory(10) 右侧; 不占用 details slot)
 
 import type { ClientConnection } from './rpc.js';
@@ -50,14 +50,14 @@ export function apply(ctx: ClientContext): void {
     ),
   );
 
-  // 会话页签 id=security-audit order=20 label=安全拦截审计
+  // 会话页签 id=security-audit order=16 label=安全
   ctx.slots.inject('conversation.view', () =>
     ctx.slots.register(
       {
         name: 'conversation.view',
         id: 'security-audit',
-        order: 20,
-        label: '安全拦截审计',
+        order: 16,
+        label: '安全',
         inject: () => ({ controller: audit }),
       },
       AuditView,

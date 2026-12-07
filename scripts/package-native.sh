@@ -56,23 +56,34 @@ Privacy 已含 ONNX 模型和 CPU ONNX Runtime；不含任何用户密钥、会�
 曾使用 Pivot 且决定改为独立部署时，先执行 \`sudo systemctl disable --now censorpivot.service agentcensord.service\`，避免两个入口同时启动相同组件。
 
 \`\`\`bash
-sudo /usr/local/bin/censorscoped init
-sudo /usr/local/bin/censorscoped status
-# stopped 时运行 sudo /usr/local/bin/censorscoped start
-sudo /usr/local/bin/censorscopectl doctor
+export PATH="/usr/local/bin:\$PATH"
+sudo censorscoped init
+sudo censorscoped status
+# stopped 时运行 sudo censorscoped start
+sudo censorscopectl doctor
 sudo systemctl start censorguardd
-sudo /usr/bin/censorguardctl doctor
-/usr/local/bin/censorprivacy init
-/usr/local/bin/censorprivacy start
+sudo censorguardctl doctor
+censorprivacy init --upstream https://api.deepseek.com --model-id deepseek-flash
+censorprivacy start
 sudo bash scripts/start-fs.sh
-PATH="/usr/local/bin:\$PATH" bash scripts/demo-two-branch-isolation.sh
+bash scripts/demo-two-branch-isolation.sh
 \`\`\`
 
 Scope 显示 stale PID 时，先确认旧 supervisor 与 Scope 进程均已退出、socket 无监听，再清理配置指定的运行文件；保留 SQLite 数据库。
 Guard 没有 socket 时查看 \`journalctl -u censorguardd -u agentcensord -n 30\`，确认未被旧统一服务反复启停。
+Privacy 的配置与启动使用将要运行 DSH 的普通用户。若 sudo 找不到命令，检查 secure_path 是否包含 /usr/local/bin。
 
 Guard 的 DSH 策略示例安装在 /usr/share/doc/censorguard/policy.dsh-default.yaml。
 DSH 插件另行安装；普通用户连接服务前需由管理员授予 socket 访问和 FS mounter 权限。
+
+关闭 DSH Web 时按 Ctrl+C，只停止 Web 和会话 worker；四个本机服务独立运行。体验结束后分别关闭：
+
+\`\`\`bash
+sudo censorscoped stop
+sudo systemctl stop censorguardd
+censorprivacy stop
+sudo systemctl stop censorfsd
+\`\`\`
 
 ## 接入 DSH（官方 npm 方式）
 
@@ -83,7 +94,7 @@ DSH 插件另行安装；普通用户连接服务前需由管理员授予 socket
 export DSH_HOME="\$HOME/.dsh-agentcensor"
 plugin_dir="\$PWD/dist/dsh"
 (cd "\$plugin_dir" && sha256sum -c SHA256SUMS)
-sudo /usr/bin/censorguardctl policy apply --policy censorguard-dsh-default \\
+sudo censorguardctl policy apply --policy censorguard-dsh-default \\
   --file /usr/share/doc/censorguard/policy.dsh-default.yaml
 npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile web add --ignore-scripts "\$plugin_dir/"*.tgz
 npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile headless add \\
@@ -94,8 +105,10 @@ source scripts/dsh-env.sh
 npx @deepseek-ai/dsh@0.2.2-rc.1 web
 \`\`\`
 
-以后在本目录运行 \`export DSH_HOME="\$HOME/.dsh-agentcensor"\`，再执行 \`./agentcensor dsh web\`。
-也可用 \`./agentcensor dsh dist/dsh\` 一次完成插件安装和 Web 启动。
+也可先执行 \`npx @deepseek-ai/dsh@0.2.2-rc.1 web\`，在左侧“插件 → 添加插件”中逐个填写服务器上四个 .tgz 包的绝对路径，安装后点击“立即启用”。
+Web 页面只管理 web profile；仍需执行上面的 headless 安装命令，随后按 Ctrl+C 关闭首次打开的 Web，加载 scripts/dsh-env.sh 并重新启动。
+无论采用哪种安装方式，都可在“插件 → 已安装插件”中开关插件。会话中的四个组件页签依次为“观测、安全、隐私、回滚”。
+以后在本目录设置相同的 DSH_HOME，执行 \`source scripts/dsh-env.sh\` 和 \`npx @deepseek-ai/dsh@0.2.2-rc.1 web\`。
 \`pnpm dsh\` 只用于已构建的 deepseek-harness 源码根目录，不能在本解压目录运行。
 DSH 源码安装步骤见项目 README 的第四步。
 EOF

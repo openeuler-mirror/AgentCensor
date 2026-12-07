@@ -219,7 +219,7 @@ export class AuditController extends Store<AuditState> {
   private polling: AbortController | null = null;
 
   constructor(private readonly conn: ClientConnection) {
-    super({ items: [], bar: statusBar(EMPTY_STATUS, 0, 0), filter: {}, selected: null });
+    super({ items: [], bar: statusBar(EMPTY_STATUS, 0, 0), filter: { result: 'DENY' }, selected: null });
   }
 
   /** start 长轮询循环: snapshot 起步 → wait 续推 */

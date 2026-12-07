@@ -20,6 +20,39 @@ const snapshot = (sequence = 0, boot = 'first') => ({
   status: { state: 'live', daemonBootId: boot, lastSequence: sequence, droppedCount: 0, evictedCount: 0, cachedCount: sequence ? 1 : 0, lastError: '' },
 });
 
+test('audit defaults to DENY while retaining ALLOW, loss markers and the full polling cursor', async () => {
+  const snap = snapshot(3);
+  snap.entries = [
+    { type: 'event', event: { ...event(1), allowed: true } },
+    { type: 'event', event: event(2) },
+    { type: 'gap', count: 1, reason: 'dropped', atSequence: 3, message: 'daemon 报告丢失 1 条事件' },
+  ];
+  let cursor;
+  const controller = new AuditController({ isLoopback: true, rpc: {
+    async call(_channel, endpoint, payload, signal) {
+      if (endpoint === 'audit/snapshot') return { ok: true, value: snap };
+      cursor = payload.afterSequence;
+      return new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    },
+  }});
+  const results = () => controller.getSnapshot().items.filter(item => item.type === 'row').map(item => item.row.result);
+  const hasLoss = () => controller.getSnapshot().items.some(item => item.type === 'gap');
+  try {
+    controller.start();
+    await tick();
+    assert.deepEqual(results(), ['DENY']);
+    assert.equal(cursor, 3, 'hidden events and loss markers must advance polling');
+    assert(hasLoss(), 'DENY filtering must preserve loss warnings');
+    controller.setFilter({ result: 'ALLOW' });
+    assert.deepEqual(results(), ['ALLOW']);
+    assert(hasLoss());
+    controller.setFilter({});
+    assert.deepEqual(results(), ['DENY', 'ALLOW']);
+    controller.setFilter({ result: 'DENY' });
+    assert.deepEqual(results(), ['DENY']);
+  } finally { controller.dispose(); }
+});
+
 test('audit tab can leave and re-enter without duplicate or abandoned requests', async () => {
   let snapshots = 0;
   const waits = [];

@@ -11,18 +11,18 @@
 export interface ConversationViewTab {
   name: string; // 'conversation.view'
   id: string; // 'security-audit'
-  order: number; // 20: chat(0) / trajectory(10) 之后
-  label: string; // '安全拦截审计'
+  order: number; // 16: 观测(15) 之后
+  label: string; // '安全'
   scope: 'session'; // 会话级页签
 }
 
-// 注册为第三个页签, 位于"对话""轨迹"右侧;
+// 组件页签顺序: 观测(15)、安全(16)、隐私(17)、回滚(18);
 // 不占用 details Slot (那是工具调用详情的单占位区域)
 export const AUDIT_TAB: ConversationViewTab = {
   name: 'conversation.view',
   id: 'security-audit',
-  order: 20,
-  label: '安全拦截审计',
+  order: 16,
+  label: '安全',
   scope: 'session',
 };
 

@@ -128,7 +128,7 @@ exports.name = 'censorprivacy-ui';
 exports.inject = ['slots', 'connection'];
 exports.apply = ctx => {
   ctx.slots.inject('conversation.view', () => ctx.slots.register({
-    name: 'conversation.view', id: 'privacy', order: 15, label: '隐私',
+    name: 'conversation.view', id: 'privacy', order: 17, label: '隐私',
     inject: sessionId => ({ connection: ctx.connection, privacySessionId: sessionId }),
   }, PrivacyView));
 };

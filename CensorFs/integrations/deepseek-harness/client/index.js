@@ -2765,7 +2765,7 @@ h('h4', { style: { margin: '0 0 6px 0', fontSize: 15, display: 'flex', alignItem
       }
     }
 
-    // ── 聊天卡：降级为只读摘要（完整 Dashboard 在 Worlds 标签）──
+    // ── 聊天卡：降级为只读摘要（完整 Dashboard 在回滚标签）──
     function BranchExploreSummary(props) {
       var state = props.state
       var variants = Object.values(state.variants)
@@ -2791,7 +2791,7 @@ return h('div', { className: 'branch-explore-summary', style: panel },
           }),
         ),
         h('div', { style: Object.assign({}, muted, { fontSize: 11, marginTop: 8, paddingTop: 6, borderTop: '1px solid #f0f2f4' }) },
-          '完整 Dashboard 见顶部 ', h('b', null, 'Worlds'), ' 标签'),
+          '完整 Dashboard 见顶部 ', h('b', null, '回滚'), ' 标签'),
       )
     }
 
@@ -3276,12 +3276,12 @@ return h('div', { className: 'branch-explore-summary', style: panel },
           }
         },
       }, BranchExploreCard))
-      // 视图 tab：Chat | 轨迹 | Worlds
+      // 组件页签：观测 | 安全 | 隐私 | 回滚
       ctx.slots.inject('conversation.view', () => ctx.slots.register({
         name: 'conversation.view',
         id: 'worlds',
-        order: 15,
-        label: () => 'Worlds',
+        order: 18,
+        label: () => '回滚',
         inject: function (sessionId) {
           return {
             executeCommand: function (line) {

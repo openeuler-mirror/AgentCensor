@@ -55,7 +55,7 @@ export interface AuditStatusBar {
   empty: boolean; // 空状态 (没有事件时显示空状态文案)
 }
 
-export const AUDIT_EMPTY_TEXT = '当前 Domain 暂无审计事件';
+export const AUDIT_EMPTY_TEXT = '当前筛选条件下暂无审计事件';
 export const AUDIT_DISCONNECTED_HINT =
   '事件流已断开, 列表保留已缓存事件; 断线期间的事件可能丢失 (见缺口标记)';
 
