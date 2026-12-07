@@ -59,7 +59,7 @@ sudo /usr/local/bin/censorscoped init
 sudo /usr/local/bin/censorscoped status
 ```
 
-`init` 会保留已有的 `/etc/censorscope/censorscoped.conf`。状态为 `stopped` 时，运行 `sudo /usr/local/bin/censorscoped start`（默认 L1，后台运行）。状态为 `running` 或 `start` 提示 `already running pid=...` 时，直接检查现有实例。若显示 `stale` 或连接失败，先核对日志与配置。[Scope 故障排查](../docs/zh/user_guide/deployment_guide/deployment.md#5-状态检查和停止)
+`init` 会保留已有的 `/etc/censorscope/censorscoped.conf`。状态为 `stopped` 时，运行 `sudo /usr/local/bin/censorscoped start`（默认 L1，后台运行）。状态为 `running` 或 `start` 提示 `already running pid=...` 时，直接检查现有实例。若显示 `stale` 或连接失败，先核对日志与配置。[Scope 故障排查](../docs/zh/user_guide/deployment_guide/deployment.md#5-状态检查和停止)；[stale PID 与旧版本数据库错误](../docs/zh/user_guide/deployment_guide/deployment.md#censorscope-stale-pid-或-query-is-not-read-only)。
 
 确认 `storage_ready=true` 后再执行 `track-add`。`doctor` 属于客户端 `censorscopectl`。使用绝对路径可避开 `/usr/bin` 或 `/usr/sbin` 中残留的版本；手工构建时，将程序路径改为实际构建的两个文件。完整 eBPF 事件需要管理员权限、内核 BTF 和可用的 tracefs。`doctor` 的 `collectors` 会列出实际采集器。
 
