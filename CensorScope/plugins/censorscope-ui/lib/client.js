@@ -727,7 +727,7 @@ window.__ModuleLoader__.load({
             name: "conversation.view",
             id: "censorscope",
             order: 15,
-            label: () => "CensorScope",
+            label: () => "观测",
             inject: (sessionId) => ({ ledger: makeLedger(sessionId), sessionId }),
           },
           CensorScopeView,

@@ -224,12 +224,18 @@ interface FilterDraft {
   target: string;
 }
 
-const EMPTY_DRAFT: FilterDraft = { result: '', kind: '', pid: '', comm: '', target: '' };
+const DEFAULT_DRAFT: FilterDraft = { result: 'DENY', kind: '', pid: '', comm: '', target: '' };
 
 export const AuditView: FC<AuditViewProps> = (props) => {
   const c = props.controller;
   const s = useSyncExternalStore(c.subscribe, c.getSnapshot);
-  const [draft, setDraft] = useState<FilterDraft>(EMPTY_DRAFT);
+  const [draft, setDraft] = useState<FilterDraft>(() => ({
+    result: s.filter.result ?? '',
+    kind: s.filter.kinds?.[0]?.toString() ?? '',
+    pid: s.filter.pid?.toString() ?? '',
+    comm: s.filter.comm ?? '',
+    target: s.filter.target ?? '',
+  }));
 
   useEffect(() => {
     c.start();
@@ -248,8 +254,8 @@ export const AuditView: FC<AuditViewProps> = (props) => {
     });
   };
   const reset = (): void => {
-    setDraft(EMPTY_DRAFT);
-    c.setFilter({});
+    setDraft(DEFAULT_DRAFT);
+    c.setFilter({ result: 'DENY' });
   };
   const onKey = (e: { key: string }): void => {
     if (e.key === 'Enter') apply();
@@ -277,11 +283,13 @@ export const AuditView: FC<AuditViewProps> = (props) => {
         </span>
       </div>
       <div style={{ ...styles.barHint, color: C.text3 }}>当前 DSH 实例的审计，包含启动、页面访问和各会话工具操作。</div>
+      <div style={{ ...styles.barHint, color: C.text3 }}>默认仅展示 DENY（拒绝）；可切换 ALLOW 或全部结果，再点击「查找」。</div>
       {!s.bar.connected ? <div style={styles.barHint}>{AUDIT_DISCONNECTED_HINT}</div> : null}
 
-      {/* 过滤 (草稿态, [查找]/回车 应用, [重置] 清空) */}
+      {/* 过滤 (草稿态, [查找]/回车 应用, [重置] 恢复默认 DENY) */}
       <div style={styles.filters}>
         <select
+          aria-label="审计结果"
           style={styles.input}
           value={draft.result}
           onChange={(e: { target: { value: string } }) => setDraft({ ...draft, result: e.target.value })}
@@ -329,6 +337,11 @@ export const AuditView: FC<AuditViewProps> = (props) => {
           重置
         </button>
       </div>
+      {draft.result !== 'DENY' || s.filter.result !== 'DENY' ? (
+        <div role="note" style={{ ...styles.barHint, paddingTop: 6 }}>
+          ALLOW 和全部结果包含大量放行事件；短时峰值可能导致审计订阅队列溢出、丢失事件。
+        </div>
+      ) : null}
 
       {/* 事件表: 吸顶表头 + 网格对齐行; 断线保留已有事件, gap 行内提示 */}
       <div style={styles.list}>

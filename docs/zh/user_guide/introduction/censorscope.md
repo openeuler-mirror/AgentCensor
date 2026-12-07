@@ -92,7 +92,7 @@ sudo ./target/release/censorscoped stop
 | 包 | 作用 | 装入 profile |
 |---|---|---|
 | `censorscope-host` | main：单 trace track-add/复用 + `/censorscope/call` 路由；worker：注入 `DSH_CENSORSCOPE_CALL_ID` + 上报 call span | web + headless |
-| `censorscope-ui` | 浏览器会话「CensorScope」Tab（工具调用级观测视图） | web |
+| `censorscope-ui` | 浏览器会话「观测」Tab（工具调用级观测视图） | web |
 | `agentcensor-session-proxy` | web 每会话 headless worker + `CENSORSCOPE_SESSION_ID` | web |
 
 已有发布包时，从 AgentCensor 仓库根目录安装到两个 profile：

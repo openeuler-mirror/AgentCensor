@@ -189,11 +189,11 @@ rules:
   writeFileSync(join(directory, 'conversation.txt'), await page.locator('body').ariaSnapshot());
   await page.getByRole('tab', { name: '轨迹', exact: true }).click();
   await page.getByText('CensorGuard Web smoke test', { exact: true }).first().waitFor();
-  await page.getByRole('tab', { name: '安全拦截审计', exact: true }).click();
+  await page.getByRole('tab', { name: '安全', exact: true }).click();
   await page.locator('[data-censorguard-audit][data-stream-state="live"]').waitFor();
   await page.getByRole('tab', { name: '对话', exact: true }).click();
   await page.getByText('CensorGuard Web test reply.', { exact: true }).waitFor();
-  await page.getByRole('tab', { name: '安全拦截审计', exact: true }).click();
+  await page.getByRole('tab', { name: '安全', exact: true }).click();
   await page.locator('[data-censorguard-audit][data-stream-state="live"]').waitFor();
   console.log('PASS conversation/trajectory/audit tab switching and audit re-entry');
   await page.getByRole('tab', { name: '对话', exact: true }).click();
@@ -209,7 +209,7 @@ rules:
   assert.equal(toolResults.length, 3, 'read and both bash calls must run through the real conversation');
   assert(toolResults.every(result => /EPERM|Operation not permitted/.test(JSON.stringify(result))), 'all three operations must be denied by BPF');
   assert(existsSync(deleteSecret), 'denied deletion must preserve the actual file');
-  await page.getByRole('tab', { name: '安全拦截审计', exact: true }).click();
+  await page.getByRole('tab', { name: '安全', exact: true }).click();
   const toolAudit = page.locator('[data-censorguard-audit]');
   const deniedReads = toolAudit.locator('[data-audit-result="DENY"]').filter({ hasText: 'chat-read.txt' });
   await toolAudit.locator(`[data-audit-result="DENY"][data-audit-tgid="${web.child.pid}"]`).filter({ hasText: 'chat-read.txt' }).first().waitFor();

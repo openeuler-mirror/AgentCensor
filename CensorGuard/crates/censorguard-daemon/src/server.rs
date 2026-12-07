@@ -8,7 +8,7 @@ use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
 use nix::sys::socket::{MsgFlags, getsockopt, recv, sockopt::PeerCredentials};
 use nix::unistd::{Gid, chown, geteuid};
 use std::fs;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
@@ -176,6 +176,9 @@ pub fn start_events(
                                 {
                                     return;
                                 }
+                                // Serialize in memory: serde otherwise writes each JSON token
+                                // to the socket separately and stalls burst consumers.
+                                let mut frame = Vec::new();
                                 loop {
                                     // Detect idle disconnects without waiting for the next audit event.
                                     match recv(
@@ -189,7 +192,17 @@ pub fn start_events(
                                     }
                                     match receiver.recv_timeout(Duration::from_millis(100)) {
                                         Ok(event) => {
-                                            if write_json_line(&mut stream, &event).is_err() {
+                                            frame.clear();
+                                            // Drain only already queued events; cap each write
+                                            // at 64 frames without delaying an isolated event.
+                                            for event in std::iter::once(event)
+                                                .chain(receiver.try_iter().take(63))
+                                            {
+                                                if write_json_line(&mut frame, &event).is_err() {
+                                                    return;
+                                                }
+                                            }
+                                            if stream.write_all(&frame).is_err() {
                                                 return;
                                             }
                                         }

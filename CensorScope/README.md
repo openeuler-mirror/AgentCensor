@@ -131,7 +131,7 @@ Scope daemon 负责解析目标并校验 socket peer 的 UID、namespace 和授�
 | 包 | 作用 | 装入 profile |
 |---|---|---|
 | `censorscope-host` | main：单 trace track-add/复用 + `/censorscope/call` 路由；worker：注入 `DSH_CENSORSCOPE_CALL_ID` + 上报 call span | web + headless |
-| `censorscope-ui` | 浏览器会话「CensorScope」Tab（工具调用级观测视图） | web |
+| `censorscope-ui` | 浏览器会话「观测」Tab（工具调用级观测视图） | web |
 | `agentcensor-session-proxy` | web 每会话 headless worker + `CENSORSCOPE_SESSION_ID` | web |
 
 `agentcensor-session-proxy` 为每个 Web 会话启动独立 worker，通过进程环境中的

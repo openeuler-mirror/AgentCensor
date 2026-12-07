@@ -95,7 +95,7 @@ test('web bridge uses Connection lifetime and client registers the native tab af
     inject(slot, fn) { assert.equal(slot, 'conversation.view'); fn(); },
     register(options, component) { tab = options; assert.equal(typeof component, 'function'); },
   } });
-  assert.equal(tab.id, 'privacy'); assert.equal(tab.label, '隐私'); assert.equal(tab.order, 15);
+  assert.equal(tab.id, 'privacy'); assert.equal(tab.label, '隐私'); assert.equal(tab.order, 17);
   assert.equal(tab.inject('current-session').connection, connection);
   assert.equal(tab.inject('current-session').privacySessionId, 'current-session');
 });
