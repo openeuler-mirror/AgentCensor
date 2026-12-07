@@ -17,7 +17,7 @@ edition = "2024"
 # 依赖最高 MSRV 为 indexmap 2.13 的 1.82, 均低于 1.88
 rust-version = "1.88"
 license = "MulanPSL-2.0"
-repository = "file:///root/Censorguard"
+repository = "https://atomgit.com/openeuler/AgentCensor"
 
 [workspace.dependencies]
 libc = "0.2.183"
