@@ -81,7 +81,7 @@ impl GatewayConfig {
             upstream_key: upstream_key.map(Zeroizing::new),
             max_decoded_bytes: 32 * 1024 * 1024,
             max_decompression_ratio: 20,
-            upstream_timeout: Duration::from_secs(60),
+            upstream_timeout: Duration::from_secs(300),
             upstream_ca_pem: None,
             enable_tls_direct: false,
             conversations: None,
@@ -128,7 +128,8 @@ impl GatewayService {
         let mut client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(config.upstream_timeout)
+            .connect_timeout(config.upstream_timeout)
+            .read_timeout(config.upstream_timeout)
             .min_tls_version(reqwest::tls::Version::TLS_1_2);
         if let Some(pem) = &config.upstream_ca_pem {
             client = client.add_root_certificate(
@@ -544,19 +545,6 @@ async fn dispatch(state: ServiceState, request: Request) -> HttpResult<Response>
     {
         return Err(Failure::bad("tool_preparation_requires_tools"));
     }
-    // This gateway supports visible text and tools, not opaque reasoning.
-    // Some OpenAI-compatible clients (including xiaoO) omit DeepSeek's
-    // provider-specific switch even when their reasoning setting is off.
-    // Set the default before protection so the approved bytes include it;
-    // an explicitly enabled/invalid thinking value still fails validation.
-    if api == Api::Chat
-        && payload["model"]
-            .as_str()
-            .is_some_and(|model| model.starts_with("deepseek-"))
-        && payload.get("thinking").is_none()
-    {
-        payload["thinking"] = serde_json::json!({"type": "disabled"});
-    }
     let target = state
         .config
         .upstream
@@ -749,7 +737,10 @@ async fn dispatch(state: ServiceState, request: Request) -> HttpResult<Response>
         return Err(Failure::bad("response_type_not_supported"));
     }
     let raw = Zeroizing::new(bounded_response(upstream, state.config.max_decoded_bytes).await?);
-    let decoded = json::from_slice(&raw)?;
+    let mut decoded = json::from_slice(&raw)?;
+    if api == Api::Chat {
+        crate::response::normalize_chat(&mut decoded, "message")?;
+    }
     if !tools_enabled
         && decoded
             .get("choices")

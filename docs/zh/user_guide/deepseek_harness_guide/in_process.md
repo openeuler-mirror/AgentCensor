@@ -16,13 +16,13 @@
 不再依赖下文的参数重写层或共享 session 路由器。
 
 先在 AgentCensor 根目录完成 `./agentcensor install --fs`，启动本机 FS 服务，
-并准备 `dist/dsh/censorfs-deepseek-harness-0.2.3.tgz`。在已构建的 DSH 源码目录执行：
+并准备 `dist/dsh/censorfs-dsh-0.2.3.tgz`。在已构建的 DSH 源码目录执行：
 
 ```bash
 agentcensor_repo=/path/to/AgentCensor
 export DSH_HOME="$HOME/.dsh-agentcensor"
-pnpm dsh plugin --profile web add "$agentcensor_repo/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz"
-pnpm dsh plugin --profile headless add "$agentcensor_repo/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz"
+pnpm dsh plugin --profile web add "$agentcensor_repo/dist/dsh/censorfs-dsh-0.2.3.tgz"
+pnpm dsh plugin --profile headless add "$agentcensor_repo/dist/dsh/censorfs-dsh-0.2.3.tgz"
 source "$agentcensor_repo/scripts/dsh-env.sh"
 pnpm dsh web
 ```
@@ -222,7 +222,7 @@ Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@deepseek-ai/dsh-llm'
 
 ```bash
 export DSH_HOME="$HOME/.dsh-agentcensor"
-plugin_file=/path/to/AgentCensor/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz
+plugin_file=/path/to/AgentCensor/dist/dsh/censorfs-dsh-0.2.3.tgz
 dsh plugin --profile web add "$plugin_file"
 dsh plugin --profile headless add "$plugin_file"
 cd "$DSH_HOME/profiles/headless"

@@ -66,8 +66,8 @@ Web profile（父进程，控制面）
 ```bash
 agentcensor_repo=/path/to/AgentCensor
 export DSH_HOME="$HOME/.dsh-agentcensor"
-pnpm dsh plugin --profile web add "$agentcensor_repo/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz"
-pnpm dsh plugin --profile headless add "$agentcensor_repo/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz"
+pnpm dsh plugin --profile web add "$agentcensor_repo/dist/dsh/censorfs-dsh-0.2.3.tgz"
+pnpm dsh plugin --profile headless add "$agentcensor_repo/dist/dsh/censorfs-dsh-0.2.3.tgz"
 source "$agentcensor_repo/scripts/dsh-env.sh"
 pnpm dsh web
 ```
@@ -134,7 +134,7 @@ export CENSORFS_INPROCESS_ONLY=0 CENSORFS_FUSE_ONLY=1
 export DSH_HOME="$HOME/.dsh-agentcensor"
 profile=web    # 对 headless 也执行一次，保持两个 profile 的版本一致
 dsh plugin --profile "$profile" remove @censorfs/deepseek-harness
-dsh plugin --profile "$profile" add /path/to/AgentCensor/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz
+dsh plugin --profile "$profile" add /path/to/AgentCensor/dist/dsh/censorfs-dsh-0.2.3.tgz
 # 验证加载的是新代码（应含 fuse-provider.js 与文件通道标记）：
 rg 'task-file|taskFilePath' "$DSH_HOME/profiles/$profile/node_modules/@censorfs/deepseek-harness/src/fuse-provider.js"
 ```

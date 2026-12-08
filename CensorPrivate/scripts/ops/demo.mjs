@@ -61,19 +61,20 @@ function start(command, args, options = {}) {
 async function run(command, args, options = {}) {
   const child = start(command, args, { ...options, ...(options.liveOutput ? { stdio: ['ignore', 'pipe', 'pipe', 'pipe'] } : {}) });
   const stdout = []; const stderr = []; let bytes = 0;
+  const maxBytes = options.maxBytes ?? 4 * 1024 * 1024;
   let liveBytes = 0;
   if (options.liveOutput) {
     const live = child.stdio[3];
     live.on('data', chunk => {
       liveBytes += chunk.length; bytes += chunk.length;
-      if (bytes > 4 * 1024 * 1024) child.kill('SIGTERM');
+      if (bytes > maxBytes) child.kill('SIGTERM');
     });
     live.pipe(process.stdout, { end: false });
   }
   for (const [stream, chunks] of [[child.stdout, stdout], [child.stderr, stderr]]) {
-    stream?.on('data', chunk => { bytes += chunk.length; if (bytes > 4 * 1024 * 1024) child.kill('SIGTERM'); else chunks.push(chunk); });
+    stream?.on('data', chunk => { bytes += chunk.length; if (bytes > maxBytes) child.kill('SIGTERM'); else chunks.push(chunk); });
   }
-  const timeout = setTimeout(() => child.kill('SIGTERM'), options.timeout ?? 120000);
+  const timeout = options.timeout === 0 ? undefined : setTimeout(() => child.kill('SIGTERM'), options.timeout ?? 120000);
   return await new Promise((resolveResult, reject) => {
     child.once('error', () => { clearTimeout(timeout); reject(new Error('command_unavailable')); });
     child.once('close', (code, signal) => {
@@ -208,7 +209,7 @@ async function fixture(mode, agent, actual, report) {
     executable: join(bin, 'censorprivacy'), nativeLibrary: mode === 'tls' ? (actual?.native_library || await nativeLibrary()) : '', tokenFile,
     runStateFile: runFile, workspace, caFile: mode === 'tls' ? (actual?.ca_file ?? (actual ? '' : join(directory, 'server.crt'))) : '',
     upstreamKeyFile: mode === 'tls' && actual?.has_key ? join(configDir, 'upstream.key') : '',
-    receiptFile: join(directory, 'receipts.jsonl'), timeoutMs: 90000, contextWindow: 32768, maxTokens: 512 };
+    receiptFile: join(directory, 'receipts.jsonl') };
   const send = body => mode === 'tls' ? tlsJSON(config, body) : requestJSON(`${base}/v1/chat/completions`, body, { token });
   return { directory, workspace, provider, token, base, config, send };
 }
@@ -288,7 +289,8 @@ async function dshProfile(directory, config, token, dshRoot, persistent = false)
   const invoke = async (prompt, liveOutput = false) => {
     // Both the DSH launcher and the headless app parse argv. End each one's
     // options so arbitrary task text cannot select a profile or print help.
-    const result = await run(command[0], [...args, '--', '--', prompt], { env, cwd: config.workspace, allowFailure: true, timeout: 180000, liveOutput });
+    const result = await run(command[0], [...args, '--', '--', prompt], { env, cwd: config.workspace, allowFailure: true,
+      timeout: persistent ? 0 : 180000, maxBytes: persistent ? Infinity : undefined, liveOutput });
     await writeFile(join(directory, 'dsh-stdout.txt'), result.stdout, { mode: 0o600 });
     await writeFile(join(directory, 'dsh-stderr.txt'), result.stderr, { mode: 0o600 });
     assertion(result.code === 0, `dsh_agent_failed_see_${join(directory, 'dsh-stderr.txt')}`);
@@ -370,7 +372,7 @@ async function managedDsh() {
     privateToolsOnly: flags.tools === '--no-tools', privateTools,
     broker: base, executable: join(bin, 'censorprivacy'), nativeLibrary: config.native_library, tokenFile: join(configDir, 'gateway.token'),
     runStateFile, upstreamKeyFile: config.has_key ? join(configDir, 'upstream.key') : '', caFile: config.ca_file ?? '', workspace,
-    timeoutMs: 90000, contextWindow: 32768, maxTokens: action === 'web' ? 4096 : 512, cliStream: action === 'run' };
+    cliStream: action === 'run' };
   let dshRoot = flags['dsh-root'];
   if (!dshRoot && await exists(join(directory, 'setup.json'))) dshRoot = JSON.parse(await privateText(join(directory, 'setup.json'))).dshRoot;
   if (!dshRoot && await exists(join(configDir, 'dsh/setup.json'))) dshRoot = JSON.parse(await privateText(join(configDir, 'dsh/setup.json'))).dshRoot;

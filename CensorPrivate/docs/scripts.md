@@ -154,7 +154,7 @@ bash scripts/package.sh --with-native
 | `bash scripts/test/operations.sh --dsh-path /path/to/deepseek-harness` | 上述条件加 Node ≥24.9、DSH 0.2.2-rc.1（npm 或源码构建） | 另加 DSH 两种模拟演示 |
 | `node scripts/test/dsh-web.mjs /path/to/CensorPrivate /path/to/deepseek-harness` | 已构建可执行文件、ONNX/ORT、DSH、Playwright 与 Chromium | 真实 CLI/Web、顶栏“隐私”、系统/用户/工具输入前后对比、请求切换、认证、刷新及窄屏 |
 
-独立 DSH 插件使用 `bash scripts/build-dsh-plugin.sh` 构建为 `dist/dsh-censorprivacy-0.3.2.tgz`，无需 npm 依赖安装。`node plugins/dsh-censorprivacy/scripts/build-client.mjs --check` 检查已分发的浏览器 bundle 与源码一致。
+独立 DSH 插件使用 `bash scripts/build-dsh-plugin.sh` 构建为 `dist/censorprivacy-dsh-0.3.2.tgz`，无需 npm 依赖安装。`node plugins/dsh-censorprivacy/scripts/build-client.mjs --check` 检查已分发的浏览器 bundle 与源码一致。
 
 `run-all.sh` 可追加 `--native`、`--runtime`、`--operations`、`--detector`、`--detector-integration`，分别运行对应层级；这些选项会引入上表条件，不会自动准备环境。
 

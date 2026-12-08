@@ -54,7 +54,7 @@ custom:
 limits:
   max_body_bytes: 8388608
   max_decoded_bytes: 33554432
-  upstream_timeout_seconds: 360
+  upstream_timeout_seconds: 300
 
 private_tools_file: null
 conversation_records_dir: /root/.config/censorprivacy/managed/xiaoo/records

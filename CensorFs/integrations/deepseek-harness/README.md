@@ -60,13 +60,13 @@ Web profile（父进程，控制面）
 
 ## 使用已打包的 DSH 插件
 
-仓库根目录 `dist/dsh/censorfs-deepseek-harness-0.2.3.tgz` 是统一分发包，同时包含事件模块。按产品流程完成本机安装后，在 DSH 源码目录用官方命令安装同一个包到两个 profile，再加载运行环境并启动。[四步快速开始](../../../README.md#quick-start)
+仓库根目录 `dist/dsh/censorfs-dsh-0.2.3.tgz` 是统一分发包，同时包含事件模块。按产品流程完成本机安装后，在 DSH 源码目录用官方命令安装同一个包到两个 profile，再加载运行环境并启动。[四步快速开始](../../../README.md#quick-start)
 
 先启动或复用 FS daemon，准备 FUSE、`bubblewrap` 和挂载权限。以实际运行 DSH 的用户执行，下面的路径替换为实际的 AgentCensor 仓库。[准备服务和权限](#从-agentcensor-安装)
 
 ```bash
-pnpm dsh plugin --profile web add /路径/AgentCensor/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz
-pnpm dsh plugin --profile headless add /路径/AgentCensor/dist/dsh/censorfs-deepseek-harness-0.2.3.tgz
+pnpm dsh plugin --profile web add /路径/AgentCensor/dist/dsh/censorfs-dsh-0.2.3.tgz
+pnpm dsh plugin --profile headless add /路径/AgentCensor/dist/dsh/censorfs-dsh-0.2.3.tgz
 source /路径/AgentCensor/scripts/dsh-env.sh
 pnpm dsh web
 ```

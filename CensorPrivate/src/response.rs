@@ -11,13 +11,70 @@ pub trait ResponseRestorer {
     fn redact_json(&self, value: &Value) -> Result<Value>;
 }
 
+// vLLM adds nullable metadata around otherwise standard Chat responses.
+// Normalize only known fields; populated opaque payloads still fail closed.
+pub(crate) fn normalize_chat(body: &mut Value, message_field: &str) -> Result<()> {
+    let body = body.as_object_mut().ok_or(Error::ProtocolBlocked)?;
+    for field in [
+        "ec_transfer_params",
+        "kv_transfer_params",
+        "metrics",
+        "prompt_token_ids",
+        "prompt_logprobs",
+        "prompt_text",
+    ] {
+        if body.remove(field).is_some_and(|value| !value.is_null()) {
+            return Err(Error::ProtocolBlocked);
+        }
+    }
+    for choice in body
+        .get_mut("choices")
+        .and_then(Value::as_array_mut)
+        .ok_or(Error::ProtocolBlocked)?
+    {
+        let choice = choice.as_object_mut().ok_or(Error::ProtocolBlocked)?;
+        if choice
+            .remove("stop_reason")
+            .is_some_and(|value| !value.is_null() && !value.is_i64() && !value.is_string())
+        {
+            return Err(Error::ProtocolBlocked);
+        }
+        for field in ["token_ids", "routed_experts", "weight_versions"] {
+            if choice.remove(field).is_some_and(|value| !value.is_null()) {
+                return Err(Error::ProtocolBlocked);
+            }
+        }
+        if let Some(message) = choice.get_mut(message_field).and_then(Value::as_object_mut) {
+            for field in ["function_call", "tool_calls", "audio"] {
+                if message.get(field).is_some_and(Value::is_null) {
+                    message.remove(field);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate(value: &Value) -> Result<()> {
     validate_envelopes(value, "", 0)?;
-    fn visit(value: &Value) -> Result<()> {
+    fn visit(value: &Value, path: &str) -> Result<()> {
         match value {
             Value::Object(object) => {
                 for (key, child) in object {
-                    if ["reasoning_content", "logprobs", "top_logprobs"].contains(&key.as_str())
+                    if ["reasoning", "reasoning_content", "thinking"].contains(&key.as_str())
+                        && !child.is_null()
+                    {
+                        let parts: Vec<_> = path.split('/').collect();
+                        if !child.is_string()
+                            || parts.len() != 4
+                            || parts[1] != "choices"
+                            || parts[2].parse::<usize>().is_err()
+                            || !["message", "delta"].contains(&parts[3])
+                        {
+                            return Err(Error::ProtocolBlocked);
+                        }
+                    }
+                    if ["logprobs", "top_logprobs"].contains(&key.as_str())
                         && !child.is_null()
                         && child != ""
                         && child != &serde_json::json!([])
@@ -28,19 +85,19 @@ pub(crate) fn validate(value: &Value) -> Result<()> {
                     if key == "input" && value.get("type") == Some(&Value::from("tool_use")) {
                         continue;
                     }
-                    visit(child)?;
+                    visit(child, &pointer(path, key)?)?;
                 }
             }
             Value::Array(values) => {
-                for value in values {
-                    visit(value)?;
+                for (index, value) in values.iter().enumerate() {
+                    visit(value, &pointer(path, &index.to_string())?)?;
                 }
             }
             _ => (),
         }
         Ok(())
     }
-    visit(value)
+    visit(value, "")
 }
 
 fn slots(value: &Value, path: &str) -> Result<Vec<String>> {
@@ -168,6 +225,9 @@ pub fn restore_response(api: Api, body: &Value, restorer: &impl ResponseRestorer
                     return Err(Error::ProtocolBlocked);
                 }
                 field_display(&mut result, &pointer(&path, "content")?, restorer)?;
+                for field in ["reasoning", "reasoning_content", "thinking"] {
+                    field_display(&mut result, &pointer(&path, field)?, restorer)?;
+                }
                 field_display(&mut result, &pointer(&path, "refusal")?, restorer)?;
                 let calls = result
                     .pointer(&pointer(&path, "tool_calls")?)

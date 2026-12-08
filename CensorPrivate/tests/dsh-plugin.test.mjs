@@ -145,15 +145,14 @@ test('DSH rejects unsupported content and never returns raw compute results or e
   for (const block of [{ type: 'image' }, { type: 'reasoning', text: 'private' }, { type: 'text', text: 'Hello', secret: 'hidden' }]) {
     assert.throws(() => serialize({ ...options, messages: [{ role: 'user', content: [block] }] }, {}), /UNSUPPORTED_CONTENT/);
   }
-  assert.throws(() => serialize({ ...options, reasoningEffort: 'high' }, {}), /UNSUPPORTED_OPTION/);
+  assert.throws(() => serialize({ ...options, reasoningEffort: '' }, {}), /UNSUPPORTED_OPTION/);
   const result = { operation: 'sum', entity_type: 'MONEY', unit: 'CNY', results: { sum: reference }, result: reference };
   assert.equal(privateResult(result, 'sum'), result);
   for (const invalid of [{ ...result, raw: '300' }, { ...result, result: '300' }, { ...result, results: { sum: 300 } }, { ...result, unit: 'sensitive-text' }]) {
     assert.throws(() => privateResult(invalid, 'sum'), /PRIVATE_RESULT_REQUIRED/);
   }
 });
-test('DeepSeek calls disable default thinking and still reject unexpected reasoning without partial text', async () => {
-  let ignoreThinking = false;
+test('DeepSeek thinking is controlled by the request and visible reasoning becomes a DSH block', async () => {
   const requests = [];
   const server = createServer(async (request, response) => {
     const chunks = [];
@@ -161,7 +160,7 @@ test('DeepSeek calls disable default thinking and still reject unexpected reason
     const body = JSON.parse(Buffer.concat(chunks));
     requests.push(body);
     response.setHeader('Content-Type', 'application/json');
-    const reasoning = ignoreThinking || body.thinking?.type !== 'disabled';
+    const reasoning = body.thinking?.type !== 'disabled';
     response.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK',
       ...(reasoning ? { reasoning_content: 'synthetic default reasoning' } : {}) }, finish_reason: 'stop' }] }));
   });
@@ -171,13 +170,55 @@ test('DeepSeek calls disable default thinking and still reject unexpected reason
     const options = { model: 'deepseek-flash', messages: [{ role: 'user', content: [{ type: 'text', text: 'Hello' }] }] };
     const chunks = [];
     for await (const chunk of adapter.stream(options)) chunks.push(chunk);
-    assert.deepEqual(requests[0].thinking, { type: 'disabled' });
+    assert.equal(requests[0].thinking, undefined);
+    assert.ok(chunks.some(chunk => chunk.type === 'reasoning-delta'));
     assert.ok(chunks.some(chunk => chunk.type === 'text-delta' && chunk.text === 'OK'));
-    ignoreThinking = true;
-    const rejected = [];
-    await assert.rejects(async () => { for await (const chunk of adapter.stream(options)) rejected.push(chunk); }, /UNSUPPORTED_RESPONSE/);
-    assert.deepEqual(rejected, []);
+    const disabled = [];
+    for await (const chunk of adapter.stream({ ...options, reasoningEffort: 'off' })) disabled.push(chunk);
+    assert.deepEqual(requests[1].thinking, { type: 'disabled' });
+    assert.ok(disabled.every(chunk => chunk.type !== 'reasoning-delta'));
+    const enabled = serialize({ ...options, reasoningEffort: 'high', messages: [
+      { role: 'assistant', content: [{ type: 'reasoning', text: '历史推理' }, { type: 'text', text: '历史回答' }] },
+    ] }, {});
+    assert.deepEqual(enabled.thinking, { type: 'enabled' });
+    assert.equal(enabled.reasoning_effort, 'high');
+    assert.equal(enabled.messages[0].reasoning_content, '历史推理');
   } finally { server.closeAllConnections(); await new Promise(ok => server.close(ok)); }
+});
+
+test('adapter defaults match Harness capacity and permit explicit larger budgets', async () => {
+  const original = process.env.CENSORPRIVACY_TOKEN; process.env.CENSORPRIVACY_TOKEN = 'synthetic-token';
+  try {
+    let adapter;
+    const ctx = { llm: { registerAdapter(_ids, value) { adapter = value; } }, tools: { register() {} } };
+    const config = { mode: 'gateway', baseURL: 'http://127.0.0.1:1234', broker: 'http://127.0.0.1:1234', model: 'test' };
+    apply(ctx, config);
+    const model = await adapter.resolveModel('censorprivacy', 'test');
+    assert.equal(model.context.contextWindow, 1048576);
+    assert.equal(model.defaultMaxTokens, 256000);
+    assert.equal(adapter.config.timeoutMs, 300000);
+    apply(ctx, { ...config, maxTokens: 300000, contextWindow: 2000000, timeoutMs: 600000 });
+    assert.equal(serialize({ model: 'test', messages: [] }, adapter.config).max_tokens, 300000);
+    assert.equal(serialize({ model: 'test', messages: [], maxTokens: 400000 }, adapter.config).max_tokens, 400000);
+  } finally {
+    if (original === undefined) delete process.env.CENSORPRIVACY_TOKEN; else process.env.CENSORPRIVACY_TOKEN = original;
+  }
+});
+
+test('vLLM uses provider defaults and explicit template and effort settings without forced thinking', async () => {
+  const config = { model: 'vllm-model', reasoningEfforts: ['none', 'medium'], reasoningEffort: 'medium',
+    chatTemplateKwargs: { enable_thinking: true, custom_hint: 'test' } };
+  const body = serialize({ model: config.model, messages: [] }, config);
+  assert.equal(body.thinking, undefined);
+  assert.equal(body.reasoning_effort, 'medium');
+  assert.deepEqual(body.chat_template_kwargs, config.chatTemplateKwargs);
+  const model = await new PrivacyAdapter(config).resolveModel('censorprivacy', config.model);
+  assert.equal(model.reasoning.defaultEffort, 'medium');
+  assert.deepEqual(model.reasoning.efforts.map(item => item.id), ['none', 'medium']);
+  const override = serialize({ model: config.model, messages: [], reasoningEffort: 'none',
+    thinking: { type: 'disabled' }, chatTemplateKwargs: { enable_thinking: false } }, config);
+  assert.deepEqual(override.thinking, { type: 'disabled' });
+  assert.deepEqual(override.chat_template_kwargs, { enable_thinking: false });
 });
 test('DeepSeek nonstream tool-call indexes are accepted as metadata and malformed indexes are rejected', async () => {
   let index = 0;

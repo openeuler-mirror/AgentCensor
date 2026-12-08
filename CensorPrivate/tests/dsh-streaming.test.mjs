@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chatSSE } from '../plugins/dsh-censorprivacy/openai-chat.mjs';
+import { chatJSON, chatSSE } from '../plugins/dsh-censorprivacy/openai-chat.mjs';
 import { PrivacyAdapter } from '../plugins/dsh-censorprivacy/index.mjs';
 
 const frame = (delta, finish_reason = null) => ({ choices: [{ index: 0, delta, finish_reason }] });
@@ -35,7 +35,7 @@ test('fragmented parallel tool calls complete only after DONE, sorted by protoco
 });
 
 test('invalid frames never release their text or incomplete tool calls', async () => {
-  for (const bad of [frame({ content: 'hidden', reasoning_content: 'opaque' }), frame({ content: 'hidden', refusal: 'no' }),
+  for (const bad of [frame({ content: 'hidden', reasoning_content: {} }), frame({ content: 'hidden', refusal: 'no' }),
     frame({ content: 'hidden', extra: 'unknown' }), { ...frame({ content: 'hidden' }), error: { message: 'private' } },
     { choices: [{ index: 1, delta: { content: 'hidden' } }] }, frame({ content: 'hidden', tool_calls: [{ index: -1 }] })]) {
     const emitted = [];
@@ -131,7 +131,7 @@ test('oversized, compressed and unexpected response types fail without exposing 
     }
     response.setHeader('content-type', mode === 'html' ? 'text/html' : 'text/event-stream');
     if (mode === 'compressed') response.setHeader('content-encoding', 'gzip');
-    response.end(mode === 'oversized' ? ':' + 'x'.repeat(1024 * 1024) : wire(frame({ content: 'do-not-emit' })) + end);
+    response.end(mode === 'oversized' ? ':' + 'x'.repeat(32 * 1024 * 1024) : wire(frame({ content: 'do-not-emit' })) + end);
   });
   await new Promise(ok => server.listen(0, '127.0.0.1', ok));
   try {
@@ -139,10 +139,66 @@ test('oversized, compressed and unexpected response types fail without exposing 
       const adapter = new PrivacyAdapter({ mode: 'gateway', baseURL: `http://127.0.0.1:${server.address().port}`, timeoutMs: 1000 });
       const emitted = [];
       const expected = mode === 'http-error' ? 'UPSTREAM_HTTP_400_DETECTION_FAILED'
-        : mode === 'html' ? 'UNSUPPORTED_RESPONSE' : 'PRIVACY_TRANSPORT_FAILED';
+        : ['html', 'oversized'].includes(mode) ? 'UNSUPPORTED_RESPONSE' : 'PRIVACY_TRANSPORT_FAILED';
       await assert.rejects(async () => { for await (const event of adapter.stream({ model: 'model', messages: [] })) emitted.push(event); },
         error => error.message === `CensorPrivacy: ${expected}`);
       assert.deepEqual(emitted, []);
     }
+  } finally { server.closeAllConnections(); await new Promise(ok => server.close(ok)); }
+});
+
+test('reasoning streams as separate DSH blocks before the answer', async () => {
+  const server = createServer((request, response) => {
+    request.resume(); response.setHeader('content-type', 'text/event-stream');
+    response.end(wire(frame({ reasoning_content: '先检查😀' })) + wire(frame({ reasoning: '再比较' })) +
+      wire(frame({ content: '结论' })) + end);
+  });
+  await new Promise(ok => server.listen(0, '127.0.0.1', ok));
+  try {
+    const adapter = new PrivacyAdapter({ mode: 'gateway', baseURL: `http://127.0.0.1:${server.address().port}` });
+    const events = await collect(adapter.stream({ model: 'model', messages: [] }));
+    assert.deepEqual(events.filter(event => event.type === 'block-end').map(event => event.block), [
+      { type: 'reasoning', text: '先检查😀再比较' }, { type: 'text', text: '结论' },
+    ]);
+    assert.deepEqual(events.filter(event => event.type === 'block-start').map(event => [event.index, event.blockType]),
+      [[0, 'reasoning'], [1, 'text']]);
+    assert.equal(events.at(-1).type, 'finish');
+  } finally { server.closeAllConnections(); await new Promise(ok => server.close(ok)); }
+});
+
+test('all textual reasoning aliases work in JSON and SSE; opaque reasoning releases no text', async () => {
+  for (const field of ['reasoning', 'reasoning_content', 'thinking']) {
+    const message = { role: 'assistant', content: 'answer', [field]: 'thought😀' };
+    const expected = [{ type: 'reasoning', text: 'thought😀' }, { type: 'text', text: 'answer' }, { type: 'finish', reason: 'stop' }];
+    assert.deepEqual([...chatJSON({ choices: [{ message, finish_reason: 'stop' }] })], expected);
+    assert.deepEqual(await collect(chatSSE(bytes(wire(frame(message)) + end))), expected);
+    for (const opaque of [{ encrypted: 'private' }, ['private'], 42]) {
+      assert.throws(() => [...chatJSON({ choices: [{ message: { ...message, [field]: opaque }, finish_reason: 'stop' }] })], /response_invalid/);
+      const emitted = [];
+      await assert.rejects(async () => { for await (const event of chatSSE(bytes(wire(frame({ content: 'hidden', [field]: opaque })) + end))) emitted.push(event); }, /response_invalid/);
+      assert.deepEqual(emitted, []);
+    }
+  }
+});
+
+test('active streams outlive the idle timeout and accept context and output above one MiB', { timeout: 10000 }, async () => {
+  let received;
+  const server = createServer(async (request, response) => {
+    const chunks = []; for await (const chunk of request) chunks.push(chunk);
+    received = JSON.parse(Buffer.concat(chunks));
+    response.setHeader('content-type', 'text/event-stream');
+    for (let i = 0; i < 8; i++) {
+      response.write(': heartbeat\n\n');
+      await delay(40);
+    }
+    response.end(wire(frame({ content: 'x'.repeat(10000) })).repeat(110) + end);
+  });
+  await new Promise(ok => server.listen(0, '127.0.0.1', ok));
+  try {
+    const adapter = new PrivacyAdapter({ mode: 'gateway', baseURL: `http://127.0.0.1:${server.address().port}`, timeoutMs: 200 });
+    const events = await collect(adapter.stream({ model: 'model', messages: [{ role: 'user', content: [{ type: 'text', text: 'y'.repeat(1100000) }] }] }));
+    assert.equal(received.max_tokens, 256000);
+    assert.equal(events.filter(event => event.type === 'text-delta').reduce((size, event) => size + event.text.length, 0), 1100000);
+    assert.equal(events.at(-1).type, 'finish');
   } finally { server.closeAllConnections(); await new Promise(ok => server.close(ok)); }
 });

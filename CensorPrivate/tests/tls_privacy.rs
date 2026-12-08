@@ -255,3 +255,25 @@ fn complete_large_wire_messages_are_detected_without_skipping_required_rules() {
     assert_eq!(display(&restored), text);
     assert_eq!(restored.len(), response.len());
 }
+#[test]
+fn reasoning_restores_aliases_without_changing_tls_wire_length() {
+    let mut gate = gate();
+    let mut transformer = LengthPreservingTransformer::new(&gate).unwrap();
+    let alias = content(
+        &transformer
+            .protect_json(&gate, Api::Chat, &request("Alice"))
+            .unwrap(),
+    );
+    for field in ["reasoning", "reasoning_content", "thinking"] {
+        let response = serde_json::to_vec(
+            &json!({"choices":[{"message":{"role":"assistant","content":"OK",field:alias}}]}),
+        )
+        .unwrap();
+        let restored = transformer
+            .restore_json(&mut gate, Api::Chat, &response)
+            .unwrap();
+        assert_eq!(restored.len(), response.len());
+        let body: Value = serde_json::from_slice(&restored).unwrap();
+        assert_eq!(body["choices"][0]["message"][field], "Alice");
+    }
+}

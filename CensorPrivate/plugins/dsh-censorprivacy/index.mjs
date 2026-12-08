@@ -14,6 +14,7 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 const keys = (value, allowed) => object(value) && Object.keys(value).every(key => allowed.includes(key));
 const programName = /^private_[a-z][a-z0-9_]{0,55}$/;
 const canonicalRef = /^<CP_[A-Z][A-Z0-9_]*_[a-z0-9]{8}>$/;
+const efforts = ['off', 'low', 'high', 'max'];
 const refsValid = (refs, pattern) => Array.isArray(refs) && refs.length >= 1 && refs.length <= 256 &&
   refs.every(value => typeof value === 'string' && pattern.test(value));
 
@@ -72,7 +73,12 @@ function text(blocks) {
   return blocks.map(block => block.text).join('\n');
 }
 export function serialize(options, config) {
-  if (options.reasoningEffort !== undefined) throw error('UNSUPPORTED_OPTION');
+  const effort = options.reasoningEffort ?? config.reasoningEffort;
+  if (effort !== undefined && (typeof effort !== 'string' || !effort.trim())) throw error('UNSUPPORTED_OPTION');
+  const deepseek = typeof options.model === 'string' && options.model.startsWith('deepseek-');
+  const disabled = ['off', 'none'].includes(effort);
+  const thinking = options.thinking ?? config.thinking ?? (deepseek && effort !== undefined ? { type: disabled ? 'disabled' : 'enabled' } : undefined);
+  const template = options.chatTemplateKwargs ?? config.chatTemplateKwargs;
   if (!Array.isArray(options.messages) || (options.system !== undefined && typeof options.system !== 'string')) throw error('UNSUPPORTED_CONTENT');
   const messages = [];
   if (options.system !== undefined) messages.push({ role: 'system', content: options.system });
@@ -88,9 +94,12 @@ export function serialize(options, config) {
       messages.push({ role: 'tool', tool_call_id: message.toolCallId, content: text(blocks) });
     } else if (message.role === 'assistant') {
       const calls = blocks.filter(block => block.type === 'tool-call');
+      const reasoning = blocks.filter(block => block.type === 'reasoning');
+      if (reasoning.some(block => !keys(block, ['type', 'text']) || typeof block.text !== 'string')) throw error('UNSUPPORTED_CONTENT');
       if (calls.some(call => !keys(call, ['type', 'id', 'name', 'arguments']) || ![call.id, call.name, call.arguments].every(value => typeof value === 'string'))) throw error('UNSUPPORTED_CONTENT');
-      const content = text(blocks.filter(block => block.type !== 'tool-call'));
+      const content = text(blocks.filter(block => !['tool-call', 'reasoning'].includes(block.type)));
       messages.push({ role: 'assistant', content: content || null,
+        ...(reasoning.length ? { reasoning_content: reasoning.map(block => block.text).join('') } : {}),
         ...(calls.length ? { tool_calls: calls.map(call => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } })) } : {}) });
     } else {
       let pending = [];
@@ -110,9 +119,11 @@ export function serialize(options, config) {
   const allowed = config.privateToolNames ?? new Set(['private_compute', ...programs(config.privateTools).keys()]);
   const tools = config.privateToolsOnly === true ? options.tools?.filter(tool => allowed.has(tool.name)) : options.tools;
   return { model: options.model, messages, stream: config.mode !== 'tls',
-    ...(typeof options.model === 'string' && options.model.startsWith('deepseek-') ? { thinking: { type: 'disabled' } } : {}),
+    ...(thinking === undefined ? {} : { thinking }),
+    ...(template === undefined ? {} : { chat_template_kwargs: template }),
+    ...(effort === undefined || deepseek && disabled ? {} : { reasoning_effort: effort }),
     ...(tools?.length ? { tools: tools.map(tool => ({ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.parameters } })) } : {}),
-    max_tokens: options.maxTokens ?? config.maxTokens,
+    max_tokens: options.maxTokens ?? config.maxTokens ?? 256000,
     ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
     ...(options.stop === undefined ? {} : { stop: options.stop }) };
 }
@@ -126,12 +137,17 @@ export class PrivacyAdapter {
   async listModels(provider) { return [{ provider, id: this.config.model, name: this.config.model, inputModalities: ['text'] }]; }
   async resolveModel(provider, model) {
     if (model !== this.config.model) throw error('MODEL_NOT_CONFIGURED');
-    return { provider, id: model, name: model, inputModalities: ['text'], context: { contextWindow: this.config.contextWindow }, defaultMaxTokens: this.config.maxTokens };
+    const supported = [...new Set([...(this.config.reasoningEfforts ?? (model.startsWith('deepseek-') ? efforts : [])),
+      ...(this.config.reasoningEffort === undefined ? [] : [this.config.reasoningEffort])])];
+    return { provider, id: model, name: model, inputModalities: ['text'],
+      context: { contextWindow: this.config.contextWindow ?? 1048576 }, defaultMaxTokens: this.config.maxTokens ?? 256000,
+      ...(supported.length ? { reasoning: { efforts: supported.map(id => ({ id, name: id })),
+        ...(this.config.reasoningEffort === undefined ? {} : { defaultEffort: this.config.reasoningEffort }) } } : {}) };
   }
   async prepareCall(provider, model) { return { model: await this.resolveModel(provider, model), stream: options => this.stream(options) }; }
   async *stream(options) {
     const config = this.config;
-    let index = 0, content = '', textOpen = false, toolCalls = 0;
+    let index = 0, content = '', blockType, toolCalls = 0;
     try {
       const body = serialize(options, config);
       // The Harness loop stamps the real session on each call. Keep it out of
@@ -144,14 +160,21 @@ export class PrivacyAdapter {
           { token: process.env.CENSORPRIVACY_TOKEN, timeoutMs: config.timeoutMs, signal: options.signal, conversation });
       for await (const event of events) {
         await this.display(event);
-        if (event.type === 'text') {
-          if (!textOpen) { yield { type: 'block-start', index, blockType: 'text' }; textOpen = true; }
+        if (event.type === 'text' || event.type === 'reasoning') {
+          if (blockType && blockType !== event.type) {
+            yield { type: 'block-end', index: index++, block: { type: blockType, text: content } };
+            blockType = undefined;
+          }
+          if (!blockType) {
+            blockType = event.type; content = '';
+            yield { type: 'block-start', index, blockType };
+          }
           content += event.text;
-          yield { type: 'text-delta', index, text: event.text };
+          yield { type: blockType === 'reasoning' ? 'reasoning-delta' : 'text-delta', index, text: event.text };
         } else if (event.type === 'tool-call') {
-          if (textOpen) {
-            yield { type: 'block-end', index: index++, block: { type: 'text', text: content } };
-            textOpen = false;
+          if (blockType) {
+            yield { type: 'block-end', index: index++, block: { type: blockType, text: content } };
+            blockType = undefined;
           }
           const block = { type: 'tool-call', id: event.id, name: event.name, arguments: event.arguments };
           yield { type: 'block-start', index, blockType: 'tool-call' };
@@ -161,7 +184,7 @@ export class PrivacyAdapter {
         } else if (event.type === 'usage') {
           yield { type: 'usage', usage: { inputTokens: event.inputTokens, outputTokens: event.outputTokens } };
         } else if (event.type === 'finish') {
-          if (textOpen) yield { type: 'block-end', index, block: { type: 'text', text: content } };
+          if (blockType) yield { type: 'block-end', index, block: { type: blockType, text: content } };
           await receipt(config, { event: 'model_response', mode: config.mode, tool_calls: toolCalls });
           yield { type: 'finish', reason: { kind: event.reason === 'tool_calls' ? 'tool-calls' : event.reason === 'length' ? 'max-tokens' : 'stop' } };
         }
@@ -175,14 +198,16 @@ export class PrivacyAdapter {
 }
 
 export function apply(ctx, supplied) {
-  const config = { timeoutMs: 90000, maxTokens: 512, contextWindow: 32768, privateToolsOnly: false, ...supplied };
+  const config = { timeoutMs: 300000, maxTokens: 256000, contextWindow: 1048576, privateToolsOnly: false, ...supplied };
   if (!['gateway', 'tls'].includes(config.mode) || !config.baseURL || !config.model || !config.broker || !process.env.CENSORPRIVACY_TOKEN) throw error('CONFIGURATION_REQUIRED');
   if (config.mode === 'gateway' && !/^http:\/\/127\.0\.0\.1:\d+$/.test(config.baseURL)) throw error('LOCAL_GATEWAY_REQUIRED');
   if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(config.broker)) throw error('LOCAL_BROKER_REQUIRED');
-  if (![config.timeoutMs, config.maxTokens, config.contextWindow].every(value => Number.isSafeInteger(value) && value > 0) || config.timeoutMs > 180000 || config.maxTokens > 8192) throw error('CONFIGURATION_INVALID');
+  if (![config.timeoutMs, config.maxTokens, config.contextWindow].every(value => Number.isSafeInteger(value) && value > 0) || config.timeoutMs > 2147483647) throw error('CONFIGURATION_INVALID');
   if (config.mode === 'tls' && ['executable', 'nativeLibrary', 'tokenFile', 'runStateFile', 'workspace'].some(key => !config[key])) throw error('TLS_CONFIGURATION_REQUIRED');
   if (config.conversationSession !== undefined && (typeof config.conversationSession !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(config.conversationSession))) throw error('CONFIGURATION_INVALID');
   if (typeof config.privateToolsOnly !== 'boolean') throw error('CONFIGURATION_INVALID');
+  if (config.reasoningEfforts !== undefined && (!Array.isArray(config.reasoningEfforts) || config.reasoningEfforts.some(value => typeof value !== 'string' || !value.trim()))) throw error('CONFIGURATION_INVALID');
+  if (config.reasoningEffort !== undefined && (typeof config.reasoningEffort !== 'string' || !config.reasoningEffort.trim())) throw error('CONFIGURATION_INVALID');
   const localPrograms = programs(config.privateTools);
   config.privateToolNames = new Set(['private_compute', ...localPrograms.keys()]);
   ctx.llm.registerAdapter(['censorprivacy'], new PrivacyAdapter(config));

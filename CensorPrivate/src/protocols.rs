@@ -73,6 +73,7 @@ const CHAT_FIELDS: &[&str] = &[
     "prompt_cache_key",
     "prompt_cache_retention",
     "thinking",
+    "chat_template_kwargs",
 ];
 const MESSAGES_FIELDS: &[&str] = &[
     "model",
@@ -509,8 +510,8 @@ pub fn protect_request(api: Api, body: &Value, context: &impl RequestProtector) 
     }
     if api == Api::Chat
         && object
-            .get("thinking")
-            .is_some_and(|value| value != &serde_json::json!({"type":"disabled"}))
+            .get("chat_template_kwargs")
+            .is_some_and(|value| !value.is_object())
     {
         return Err(Error::ProtocolBlocked);
     }

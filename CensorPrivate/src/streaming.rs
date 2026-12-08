@@ -286,8 +286,17 @@ impl SseTransformer {
                 .ok_or(Error::ProtocolBlocked)?
                 .keys()
                 .any(|key| {
-                    !["role", "content", "refusal", "tool_calls", "function_call"]
-                        .contains(&key.as_str())
+                    ![
+                        "role",
+                        "content",
+                        "reasoning",
+                        "reasoning_content",
+                        "thinking",
+                        "refusal",
+                        "tool_calls",
+                        "function_call",
+                    ]
+                    .contains(&key.as_str())
                 })
             {
                 return Err(Error::ProtocolBlocked);
@@ -299,7 +308,13 @@ impl SseTransformer {
             {
                 return Err(Error::ProtocolBlocked);
             }
-            for field in ["content", "refusal"] {
+            for field in [
+                "reasoning",
+                "reasoning_content",
+                "thinking",
+                "content",
+                "refusal",
+            ] {
                 if let Some(fragment) = delta.get(field).filter(|value| !value.is_null()) {
                     let fragment = fragment.as_str().ok_or(Error::ProtocolBlocked)?;
                     delta[field] = self
@@ -355,11 +370,9 @@ impl SseTransformer {
                 for channel in channels {
                     let tail = self.flush(&channel, gate)?;
                     if !tail.is_empty() {
-                        before.push_str(&self.event(
-                            Self::chat_delta(&data, &index, json!({channel.field:tail})),
-                            None,
-                            gate,
-                        )?);
+                        let delta = &mut data["choices"][position]["delta"];
+                        let head = delta[&channel.field].as_str().unwrap_or("");
+                        delta[&channel.field] = format!("{head}{tail}").into();
                     }
                 }
                 let channels: Vec<_> = self
@@ -696,9 +709,12 @@ impl SseTransformer {
             self.closed = true;
             return Ok("data: [DONE]\n\n".into());
         }
-        let data = json::from_slice(payload.as_bytes())?;
+        let mut data = json::from_slice(payload.as_bytes())?;
         if !data.is_object() {
             return Err(Error::ProtocolBlocked);
+        }
+        if self.api == Api::Chat {
+            response::normalize_chat(&mut data, "delta")?;
         }
         response::validate(&data)?;
         let observed = gate.redact_json(&data)?;

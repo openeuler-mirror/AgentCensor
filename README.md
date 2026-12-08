@@ -128,7 +128,7 @@ cd AgentCensor-0.1.0
 
 ### 启动本机服务
 
-以下命令由日常使用 DSH 的开发用户在仓库根目录执行，需要特权的命令带 `sudo`。只启动已安装的组件，后台服务在关闭 DSH 后仍会继续运行，体验结束时可按各节命令停止。
+以下命令由日常使用 DSH 的开发用户在仓库根目录或 `AgentCensor-0.1.0` 二进制解压目录执行，需要特权的命令带 `sudo`。只启动已安装的组件，后台服务在关闭 DSH 后仍会继续运行，体验结束时可按各节命令停止。
 
 在当前终端优先使用本次安装的程序：
 
@@ -197,7 +197,7 @@ censorprivacy stop
 
 #### CensorFS · 文件回滚
 
-启动本地服务，首次运行会初始化空的 `main` 分支：
+源码安装时，在仓库根目录启动本地服务；首次运行会初始化空的 `main` 分支：
 
 ```bash
 sudo bash CensorFs/scripts/start-local.sh
@@ -243,18 +243,20 @@ alice ALL=(root) NOPASSWD: /usr/libexec/censorfs/censorfs-mounter
 
 准备 Node.js ≥24.9 和 pnpm 11.28.5，以前面已授权的普通用户操作。下面三种方式任选一种：方式一、二使用官方命令安装插件，方式三在 Web 中可视化添加。各节命令均从 AgentCensor 仓库根目录或 `AgentCensor-0.1.0` 二进制解压目录开始。
 
-先将以下四个插件包与 [SHA256SUMS](dist/dsh/SHA256SUMS) 单独下载到当前目录下的 `dist/dsh/`（可先执行 `mkdir -p dist/dsh`）。本机二进制包不包含这四个插件包。
+先准备以下四个插件包与 [SHA256SUMS](dist/dsh/SHA256SUMS)，共五个文件。本机二进制包不包含这些文件，需要单独下载；其中 `SHA256SUMS` 用于检查四个插件包是否完整。
 
 | 组件 | 插件包 |
 | --- | --- |
 | CensorScope | [censorscope-dsh-0.1.8.tgz](dist/dsh/censorscope-dsh-0.1.8.tgz) |
 | CensorGuard | [censorguard-dsh-0.5.0.tgz](dist/dsh/censorguard-dsh-0.5.0.tgz) |
-| CensorPrivacy | [dsh-censorprivacy-0.3.2.tgz](dist/dsh/dsh-censorprivacy-0.3.2.tgz) |
-| CensorFS | [censorfs-deepseek-harness-0.2.3.tgz](dist/dsh/censorfs-deepseek-harness-0.2.3.tgz) |
+| CensorPrivacy | [censorprivacy-dsh-0.3.2.tgz](dist/dsh/censorprivacy-dsh-0.3.2.tgz) |
+| CensorFS | [censorfs-dsh-0.2.3.tgz](dist/dsh/censorfs-dsh-0.2.3.tgz) |
+
+在 AgentCensor 仓库根目录或二进制解压目录执行，将 `/path/to/dsh` 替换为存放四个插件包和 `SHA256SUMS` 的绝对路径。以下变量在同一终端沿用：
 
 ```bash
 agentcensor_dir="$PWD"
-plugin_dir="$agentcensor_dir/dist/dsh"
+plugin_dir="/path/to/dsh"
 (cd "$plugin_dir" && sha256sum -c SHA256SUMS)
 ```
 
@@ -267,7 +269,6 @@ plugin_dir="$agentcensor_dir/dist/dsh"
 安装 DSH：按 [DSH 官方源码运行说明](https://github.com/deepseek-ai/deepseek-harness#run-from-source)构建，从 AgentCensor 仓库根目录或二进制解压目录执行：
 
 ```bash
-agentcensor_dir="$PWD"
 cd ..
 git clone --branch dsh-v0.2.2-rc.1 https://github.com/deepseek-ai/deepseek-harness.git
 cd deepseek-harness
@@ -279,12 +280,11 @@ pnpm run build
 
 ```bash
 export DSH_HOME="$HOME/.dsh-agentcensor"
-plugin_dir="$agentcensor_dir/dist/dsh"
 pnpm dsh plugin --profile web add --ignore-scripts "$plugin_dir/"*.tgz
 pnpm dsh plugin --profile headless add \
   "$plugin_dir/censorscope-dsh-0.1.8.tgz" \
-  "$plugin_dir/dsh-censorprivacy-0.3.2.tgz" \
-  "$plugin_dir/censorfs-deepseek-harness-0.2.3.tgz"
+  "$plugin_dir/censorprivacy-dsh-0.3.2.tgz" \
+  "$plugin_dir/censorfs-dsh-0.2.3.tgz"
 source "$agentcensor_dir/scripts/dsh-env.sh"
 pnpm dsh web
 ```
@@ -304,13 +304,12 @@ pnpm dsh web
 
 ```bash
 export DSH_HOME="$HOME/.dsh-agentcensor"
-plugin_dir="$PWD/dist/dsh"
 npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile web add --ignore-scripts "$plugin_dir/"*.tgz
 npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile headless add \
   "$plugin_dir/censorscope-dsh-0.1.8.tgz" \
-  "$plugin_dir/dsh-censorprivacy-0.3.2.tgz" \
-  "$plugin_dir/censorfs-deepseek-harness-0.2.3.tgz"
-source scripts/dsh-env.sh
+  "$plugin_dir/censorprivacy-dsh-0.3.2.tgz" \
+  "$plugin_dir/censorfs-dsh-0.2.3.tgz"
+source "$agentcensor_dir/scripts/dsh-env.sh"
 npx @deepseek-ai/dsh@0.2.2-rc.1 web
 ```
 
@@ -334,19 +333,18 @@ npx @deepseek-ai/dsh@0.2.2-rc.1 web
 在浏览器中完成以下操作：
 
 1. 打开左侧「插件」，点击「添加插件」。
-2. 输入 DSH 所在主机上 `.tgz` 包的绝对路径，例如 `/home/alice/AgentCensor/dist/dsh/censorscope-dsh-0.1.8.tgz`，点击「安装」。插件包需放在当前普通用户可读取的目录中。
+2. 输入 DSH 所在主机上 `.tgz` 包的绝对路径，例如 `/home/alice/downloads/dsh/censorscope-dsh-0.1.8.tgz`，点击「安装」。路径来自前面设置的 `plugin_dir`，插件包需放在当前普通用户可读取的目录中。
 3. 安装完成后点击「立即启用」。若提示依赖安装脚本审批，确认可信依赖后按界面提示重试。
 4. 对上表的四个包逐一执行，确认它们在「已安装插件」中均已启用。通过 SSH 使用时，输入的是服务器路径。
 
 Web 页面管理的是 `web` profile。Scope 的后台 Agent 运行在 `headless`，还需安装相同的 Scope、Privacy 和 FS 包；Guard 由父 DSH 进程树统一保护。在启动终端按 `Ctrl+C` 关闭第一次打开的 Web，再执行：
 
 ```bash
-plugin_dir="$PWD/dist/dsh"
 npx @deepseek-ai/dsh@0.2.2-rc.1 plugin --profile headless add \
   "$plugin_dir/censorscope-dsh-0.1.8.tgz" \
-  "$plugin_dir/dsh-censorprivacy-0.3.2.tgz" \
-  "$plugin_dir/censorfs-deepseek-harness-0.2.3.tgz"
-source scripts/dsh-env.sh
+  "$plugin_dir/censorprivacy-dsh-0.3.2.tgz" \
+  "$plugin_dir/censorfs-dsh-0.2.3.tgz"
+source "$agentcensor_dir/scripts/dsh-env.sh"
 npx @deepseek-ai/dsh@0.2.2-rc.1 web
 ```
 
@@ -426,13 +424,19 @@ sudo censorfs --socket /run/censorfs/control.sock info
 sudo censorfs --socket /run/censorfs/control.sock branch-list
 ```
 
-再用临时实例体验两个分支的隔离写入和提交，结束时应输出 `PASS`：
+再用临时实例体验两个分支的隔离写入和提交，结束时应输出 `PASS`。源码安装，在仓库根目录执行：
 
 ```bash
 bash CensorFs/scripts/demo-two-branch-isolation.sh
 ```
 
-二进制包内的演示脚本为 `scripts/demo-two-branch-isolation.sh`，替换上述路径即可。体验结束时，按前面的组件关闭命令停止服务。
+二进制安装，在解压目录执行：
+
+```bash
+bash scripts/demo-two-branch-isolation.sh
+```
+
+体验结束时，按前面的组件关闭命令停止服务。
 
 </details>
 

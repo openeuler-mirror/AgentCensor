@@ -2,7 +2,7 @@
 
 `CensorPrivate/config.yaml` 同时管理部署参数和检测规则。`server` 管理网关运行参数及有效期，`detection` 选择检测类别和敏感路径，`custom`（自定义）添加业务词典、正则与标签，并通过 epoch 标记规则版本，无需另一个策略文件。模型目录及其中的 `config.json`、`manifest.json` 等文件继续独立保留；网关和上游的认证凭据通过文件路径引用。
 
-源码目录 `~/AgentCensor/CensorPrivate/` 的 [config.yaml](../config.yaml) 已完整填写当前配置：上游 `https://api.deepseek.com`、模型 `deepseek-flash`、监听 `127.0.0.1:8775`、有效期 86400 秒、上游请求超时 360 秒、CPU 线程数 4、batch 1、每窗口 16 秒，检测类别全部开启。模型和运行库使用仓库内的现有路径，凭据和运行状态引用当前 managed 实例目录。未启用的配置显式填写 `null`、`[]` 或 `{}`。迁移机器或制作镜像时，按实际布局修改这些路径和连接参数。版本仍为 0.3.2。
+源码目录 `~/AgentCensor/CensorPrivate/` 的 [config.yaml](../config.yaml) 已完整填写当前配置：上游 `https://api.deepseek.com`、模型 `deepseek-flash`、监听 `127.0.0.1:8775`、有效期 86400 秒、上游连续无数据超时 300 秒、CPU 线程数 4、batch 1、每窗口 16 秒，检测类别全部开启。模型和运行库使用仓库内的现有路径，凭据和运行状态引用当前 managed 实例目录。未启用的配置显式填写 `null`、`[]` 或 `{}`。迁移机器或制作镜像时，按实际布局修改这些路径和连接参数。版本仍为 0.3.2。
 
 ## 启动与校验
 
@@ -111,7 +111,7 @@ HTTP 网关按本机 Agent/会话标识区分普通敏感值，此行为不依�
 | `custom.default_labels` | 默认 `[confidential]`；非空标签集合 |
 | `limits.max_body_bytes` | 默认 8388608；1–268435456 字节 |
 | `limits.max_decoded_bytes` | 默认 33554432；1–268435456 字节 |
-| `limits.upstream_timeout_seconds` | 随附配置 360，省略时内置默认 60；1–86400 秒，上游请求超时，与本地推理超时独立 |
+| `limits.upstream_timeout_seconds` | 默认 300；1–86400 秒，上游连接及连续无数据读取的超时，持续到达的数据会重置读取计时；与本地推理超时独立 |
 | `private_tools_file` | 可选私密程序注册 JSON；保留现有仅回环监听限制 |
 | `conversation_records_dir` | 可选会话记录目录；保留现有 IPv4 本机 HTTP 监听限制 |
 

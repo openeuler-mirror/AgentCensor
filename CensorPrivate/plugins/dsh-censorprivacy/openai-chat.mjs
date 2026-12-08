@@ -5,6 +5,11 @@ const validIndex = value => Number.isSafeInteger(value) && value >= 0;
 const invalid = () => { throw new Error('response_invalid'); };
 const reasons = ['stop', 'tool_calls', 'length'];
 
+function reasoning(message) {
+  if (['reasoning_content', 'reasoning', 'thinking'].some(key => message[key] != null && typeof message[key] !== 'string')) invalid();
+  return ['reasoning', 'reasoning_content', 'thinking'].map(key => message[key] ?? '').join('');
+}
+
 function usage(value) {
   if (!object(value) || ['prompt_tokens', 'completion_tokens'].some(key => value[key] !== undefined && !validIndex(value[key]))) invalid();
   return { type: 'usage', inputTokens: value.prompt_tokens ?? 0, outputTokens: value.completion_tokens ?? 0 };
@@ -22,13 +27,15 @@ function tool(call) {
 export function* chatJSON(result) {
   const choice = result?.choices?.[0], message = choice?.message;
   if (!Array.isArray(result?.choices) || result.choices.length !== 1 ||
-      !keys(message, ['role', 'content', 'tool_calls', 'refusal', 'reasoning_content']) || message.role !== 'assistant' ||
-      (message.reasoning_content != null && message.reasoning_content !== '') || (message.refusal != null && message.refusal !== '') ||
+      !keys(message, ['role', 'content', 'tool_calls', 'refusal', 'reasoning_content', 'reasoning', 'thinking']) || message.role !== 'assistant' ||
+      (message.refusal != null && message.refusal !== '') ||
       (message.content != null && typeof message.content !== 'string') ||
       (message.tool_calls !== undefined && !Array.isArray(message.tool_calls)) || !reasons.includes(choice.finish_reason)) invalid();
   // Validate the complete response before releasing any of its text.
   const calls = (message.tool_calls ?? []).map(tool);
   const tokens = result.usage === undefined ? undefined : usage(result.usage);
+  const thought = reasoning(message);
+  if (thought) yield { type: 'reasoning', text: thought };
   if (message.content) yield { type: 'text', text: message.content };
   yield* calls;
   if (tokens) yield tokens;
@@ -91,12 +98,13 @@ export async function* chatSSE(source) {
     }
     const choice = frame.choices[0], delta = choice?.delta ?? {};
     if (!keys(choice, ['index', 'delta', 'finish_reason', 'logprobs']) || choice.index !== 0 || choice.logprobs != null ||
-        !keys(delta, ['role', 'content', 'tool_calls', 'reasoning_content', 'refusal']) ||
+        !keys(delta, ['role', 'content', 'tool_calls', 'reasoning_content', 'reasoning', 'thinking', 'refusal']) ||
         (delta.role !== undefined && delta.role !== 'assistant') ||
-        (delta.reasoning_content != null && delta.reasoning_content !== '') || (delta.refusal != null && delta.refusal !== '') ||
+        (delta.refusal != null && delta.refusal !== '') ||
         (delta.content != null && typeof delta.content !== 'string') ||
         (delta.tool_calls != null && !Array.isArray(delta.tool_calls)) || reason) invalid();
     if (choice.finish_reason != null && !reasons.includes(choice.finish_reason)) invalid();
+    const thought = reasoning(delta);
     // Validate all members of this frame before yielding its text.
     for (const part of delta.tool_calls ?? []) {
       if (!keys(part, ['index', 'id', 'type', 'function']) || !validIndex(part.index) || part.index >= 64 ||
@@ -118,6 +126,7 @@ export async function* chatSSE(source) {
       if (call.function.name.length > 128 || call.function.arguments.length > 1024 * 1024) invalid();
       calls.set(part.index, call);
     }
+    if (thought) yield { type: 'reasoning', text: thought };
     if (delta.content) yield { type: 'text', text: delta.content };
     if (choice.finish_reason != null) reason = choice.finish_reason;
   }

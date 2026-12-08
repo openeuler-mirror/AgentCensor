@@ -369,10 +369,10 @@ censorprivacy compute aggregate "$REF_A" "$REF_B"
 
 支持 `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/messages/count_tokens`。普通网关支持已实现的 JSON 与文本 SSE 格式。只有授权的被动显示位置可以恢复；代码、链接目标、普通工具参数和未知通道不会恢复原值。
 
-网关对未指定 `thinking` 的 `deepseek-*` Chat Completions 请求补充 `{"type":"disabled"}`。显式开启思考或非空 `reasoning_content` 会被拒绝；TLS direct 字节流不自动添加该字段。
+网关沿用上游默认的思考模式，也支持显式 `thinking`、`reasoning_effort` 和 vLLM `chat_template_kwargs`。Chat Completions 的 `reasoning`、`reasoning_content`、`thinking` 文本字段与正文一样恢复被授权的引用并遮盖凭据；加密或结构化推理仍拒绝处理。历史推理回传上游前会重新检测脱敏。
 
 ### Agent 接入范围
 
-DSH 使用独立 profile，默认同时开放原生工具和私密工具，`--disable_tool` 仅保留私密工具；支持非 reasoning Chat Completions 与工具调用，未知内容块拒绝处理。gateway 模式的 Web 与 `dsh run` 使用真实 SSE，校验后的文字逐段显示；工具调用在完整参数与流结束校验后交给 DSH。TLS direct 保留完整 JSON 校验。插件字段见 [DSH 插件说明](../plugins/dsh-censorprivacy/README.md)。
+DSH 使用独立 profile，默认同时开放原生工具和私密工具，`--disable_tool` 仅保留私密工具；支持文本推理 Chat Completions 与工具调用，未知内容块拒绝处理。gateway 模式的 Web 与 `dsh run` 使用真实 SSE，校验后的正文与推理分别映射为 DSH 内容块；工具调用在完整参数与流结束校验后交给 DSH。默认上下文窗口为 1048576、输出预算为 256000，gateway 连续 300 秒无数据时超时。TLS direct 保留完整 JSON 校验。插件字段见 [DSH 插件说明](../plugins/dsh-censorprivacy/README.md)。
 
 xiaoO 使用网关与原生 SSE，配置的 `api_base` 是带本次启动会话标识的完整 `/xiaoo/<session>/no-tools/v1/chat/completions` 地址（开启工具时省略 `no-tools/`）；会话标识仅用于本机记录，不发送给上游。TUI 中的模型请求归属本次启动，重新启动 xiaoO 会创建另一条会话。网关记录实际模型交互，未发送给模型的 TUI 编辑、界面命令不在记录范围内。普通工具参数不恢复隐私原值，尚未注册 DSH 的 `private_compute`。`demo --enable-tools` 仅开放 `file_read`。`run/TUI` 默认不向上游提供工具定义，并阻止工具调用；显式启用后，其工具权限由实际运行环境管理。准备将工具目录检测移至进入对话前，耗时仍取决于 CPU 和目录大小；TUI 自身的系统提示与新文本仍需在请求时检测。
