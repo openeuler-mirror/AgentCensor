@@ -112,12 +112,12 @@ if [[ $action != web ]]; then
     add_options+=(--ignore-scripts)
   fi
   if [[ ${components[privacy]:-} ]]; then
-    privacy=$(archive dsh-censorprivacy)
+    privacy=$(archive censorprivacy-dsh)
     web_packages+=("$privacy")
     headless_packages+=("$privacy")
   fi
   if [[ ${components[fs]:-} ]]; then
-    fs=$(archive censorfs-deepseek-harness)
+    fs=$(archive censorfs-dsh)
     web_packages+=("$fs")
     headless_packages+=("$fs")
   fi

@@ -297,7 +297,7 @@ async fn serve(mut args: Serve) -> Result<()> {
         .or(settings.server.tls_direct)
         .unwrap_or(false);
     config.upstream_timeout =
-        std::time::Duration::from_secs(settings.limits.upstream_timeout_seconds.unwrap_or(60));
+        std::time::Duration::from_secs(settings.limits.upstream_timeout_seconds.unwrap_or(300));
     config.max_decoded_bytes = settings
         .limits
         .max_decoded_bytes

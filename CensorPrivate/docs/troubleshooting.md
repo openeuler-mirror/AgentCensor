@@ -52,7 +52,7 @@ export CP_DETECTOR_ORT_LIBRARY=/path/to/libonnxruntime.so
 | 模型返回 502 或 `protocol_blocked` | 检查受支持的请求/响应格式；未知内容、opaque reasoning、图片等不受支持格式会拒绝。原始上游错误正文不应成为公共日志 |
 | 启动返回 `ner_device_unavailable` | 选择了 CUDA/CANN，但 ORT 不支持对应 provider、依赖缺失、设备编号不可见或初始化失败。将 `ner.ort_library` 指向对应的 ORT，并检查驱动、CUDA/cuDNN 或 CANN 及设备可见性。完整包默认附带 CPU 库；使用 CPU 时同时选择 CPU 库和 `ner.device: cpu` |
 | 启动返回 `ner_config_invalid` | 检查 `CP_NER_DEVICE`、`CP_NER_BATCH_SIZE` 或嵌入配置；设备列表禁止重复，batch 为 1–256，默认 CPU/batch 1 |
-| DeepSeek 思考回复被拒绝 | 使用关闭思考的 Chat Completions。网关仅对未指定 `thinking` 的 `deepseek-*` 请求自动补关闭值；显式开启仍拒绝，TLS direct 不自动改此字段 |
+| 思考回复被拒绝 | Chat Completions 支持 `reasoning`、`reasoning_content`、`thinking` 文本推理，无需关闭思考。检查是否包含加密或结构化推理、未知内容块或无效隐私引用；vLLM 模板开关可显式配置 `chatTemplateKwargs` |
 | SECRET 没有恢复 | 预期行为。SECRET 原值不恢复，显示为遮盖文本 |
 | 普通隐私也没有恢复 | 模型需完整保留占位符，包括尖括号；只在授权的被动显示位置恢复。代码、URL 目标和普通工具参数不恢复 |
 

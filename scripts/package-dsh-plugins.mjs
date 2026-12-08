@@ -89,13 +89,16 @@ try {
 `);
 
   const archives = [
-    pack(scope), pack(join(root, 'CensorGuard/plugins/dsh-censorguard')),
-    pack(join(root, 'CensorPrivate/plugins/dsh-censorprivacy')), pack(fs),
-  ];
+    ['censorscope-dsh', scope],
+    ['censorguard-dsh', join(root, 'CensorGuard/plugins/dsh-censorguard')],
+    ['censorprivacy-dsh', join(root, 'CensorPrivate/plugins/dsh-censorprivacy')],
+    ['censorfs-dsh', fs],
+  ].map(([name, directory]) => ({
+    archive: pack(directory), filename: `${name}-${manifest(directory).version}.tgz`,
+  }));
   mkdirSync(output, { recursive: true });
   const checksums = [];
-  for (const archive of archives) {
-    const filename = archive.slice(archive.lastIndexOf('/') + 1);
+  for (const { archive, filename } of archives) {
     const bytes = readFileSync(archive);
     const pending = join(output, `.${filename}.${process.pid}`);
     writeFileSync(pending, bytes);
@@ -104,6 +107,10 @@ try {
     console.log(join(output, filename));
   }
   writeFileSync(join(output, 'SHA256SUMS'), `${checksums.join('\n')}\n`);
+  for (const { archive, filename } of archives) {
+    const previousName = archive.slice(archive.lastIndexOf('/') + 1);
+    if (previousName !== filename) rmSync(join(output, previousName), { force: true });
+  }
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

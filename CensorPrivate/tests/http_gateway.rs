@@ -88,6 +88,28 @@ async fn provider(State(state): State<Mock>, request: Request) -> Response {
                 .into_response()
         }
         6 => return Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"read","type":"function","function":{"name":"file_read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})).into_response(),
+        7 => {
+            let content = body["messages"][0]["content"].as_str().unwrap();
+            let reasoning = format!("分析 {content} {KEY}");
+            if body["stream"] == true {
+                let mut wire = String::new();
+                for fragment in reasoning.chars() {
+                    wire += &format!("data: {}\n\n", json!({"prompt_token_ids":null,"choices":[{"index":0,"delta":{"reasoning":fragment.to_string(),"tool_calls":null},"token_ids":null,"finish_reason":null}]}));
+                }
+                wire += &format!("data: {}\n\ndata: [DONE]\n\n", json!({"kv_transfer_params":null,"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop","stop_reason":1}]}));
+                return ([("content-type", "text/event-stream")], wire).into_response();
+            }
+            return Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":content,"reasoning":reasoning,"audio":null,"tool_calls":null},"finish_reason":"stop","stop_reason":null}]})).into_response();
+        }
+        mode @ (8 | 9) => {
+            let stream = futures_util::stream::unfold(0, move |index| async move {
+                if index == 8 { return None; }
+                tokio::time::sleep(std::time::Duration::from_millis(if mode == 8 { 40 } else { 500 })).await;
+                let wire = if index == 7 { "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" } else { ": heartbeat\n\n" };
+                Some((Ok::<_, std::io::Error>(wire), index + 1))
+            });
+            return ([("content-type", "text/event-stream")], Body::from_stream(stream)).into_response();
+        }
         _ => (),
     }
     if path == "/v1/messages/count_tokens" {
@@ -276,6 +298,13 @@ async fn setup_with_store(
     limit: usize,
     store: Option<Arc<ConversationStore>>,
 ) -> (GatewayService, Mock, tokio::task::JoinHandle<()>) {
+    setup_with_timeout(limit, store, std::time::Duration::from_secs(300)).await
+}
+async fn setup_with_timeout(
+    limit: usize,
+    store: Option<Arc<ConversationStore>>,
+    timeout: std::time::Duration,
+) -> (GatewayService, Mock, tokio::task::JoinHandle<()>) {
     let state = Mock::default();
     let app = Router::new().fallback(provider).with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -293,6 +322,7 @@ async fn setup_with_store(
     .unwrap();
     config.max_decoded_bytes = limit;
     config.conversations = store;
+    config.upstream_timeout = timeout;
     let service = GatewayService::new(gate, config).unwrap();
     (service, state, handle)
 }
@@ -553,7 +583,7 @@ async fn agent_conversations_group_headers_and_base_urls_without_leaking_metadat
 }
 
 #[tokio::test]
-async fn deepseek_gateway_defaults_to_visible_output_without_overriding_explicit_thinking() {
+async fn gateway_preserves_provider_defaults_and_explicit_thinking_controls() {
     let (service, mock, handle) = setup(1_048_576).await;
     for model in ["deepseek-flash", "configured-model"] {
         let response = service
@@ -572,22 +602,126 @@ async fn deepseek_gateway_defaults_to_visible_output_without_overriding_explicit
     }
     {
         let calls = mock.calls.lock().unwrap();
-        assert_eq!(calls[0].2["thinking"], json!({"type":"disabled"}));
+        assert!(calls[0].2.get("thinking").is_none());
         assert!(calls[1].2.get("thinking").is_none());
         assert!(!calls[0].2.to_string().contains("张三"));
     }
-    for thinking in [json!({"type":"enabled"}), json!(null), json!({})] {
+    for options in [
+        json!({"thinking":{"type":"enabled"},"reasoning_effort":"high"}),
+        json!({"thinking":{"type":"disabled"}}),
+        json!({"thinking":{"type":"enabled","budget_tokens":1024}}),
+        json!({"chat_template_kwargs":{"thinking":true}}),
+        json!({"chat_template_kwargs":{"enable_thinking":true,"custom_hint":"test"}}),
+        json!({"chat_template_kwargs":{"thinking":false}}),
+    ] {
+        let mut body =
+            json!({"model":"deepseek-flash","messages":[{"role":"user","content":"姓名：张三"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
         let response = service
             .router()
-            .oneshot(request(
-                "/v1/chat/completions",
-                json!({"model":"deepseek-flash","messages":[],"thinking":thinking}),
-            ))
+            .oneshot(request("/v1/chat/completions", body))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::OK);
+        let calls = mock.calls.lock().unwrap();
+        let captured = &calls.last().unwrap().2;
+        for (key, value) in options.as_object().unwrap() {
+            assert_eq!(&captured[key], value);
+        }
+        assert!(!captured.to_string().contains("张三"));
     }
-    assert_eq!(mock.calls.lock().unwrap().len(), 2);
+    assert_eq!(mock.calls.lock().unwrap().len(), 8);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn vllm_json_and_sse_restore_reasoning_and_redact_fragmented_credentials() {
+    let (service, mock, handle) = setup(1_048_576).await;
+    mock.mode.store(7, Ordering::SeqCst);
+    for streaming in [false, true] {
+        let response = service.router().oneshot(request("/v1/chat/completions", json!({"model":"configured-model","messages":[{"role":"user","content":"姓名：张三"}],"stream":streaming,"chat_template_kwargs":{"enable_thinking":true}}))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let (reasoning, answer) = if streaming {
+            let raw = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+            let wire = std::str::from_utf8(&raw).unwrap();
+            assert!(wire.ends_with("data: [DONE]\n\n"));
+            assert!(!wire.contains(KEY));
+            for field in [
+                "stop_reason",
+                "prompt_token_ids",
+                "token_ids",
+                "kv_transfer_params",
+            ] {
+                assert!(!wire.contains(field));
+            }
+            let frames: Vec<Value> = wire
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|line| *line != "[DONE]")
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            (
+                frames
+                    .iter()
+                    .filter_map(|frame| frame["choices"][0]["delta"]["reasoning"].as_str())
+                    .collect::<String>(),
+                frames
+                    .iter()
+                    .filter_map(|frame| frame["choices"][0]["delta"]["content"].as_str())
+                    .collect::<String>(),
+            )
+        } else {
+            let body = decode(response).await;
+            (
+                body["choices"][0]["message"]["reasoning"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                body["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        };
+        assert_eq!(reasoning, "分析 姓名：张三 [REDACTED_SECRET]");
+        assert_eq!(answer, "姓名：张三");
+        assert!(!mock
+            .calls
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .2
+            .to_string()
+            .contains("张三"));
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn gateway_stream_timeout_tracks_idle_reads_instead_of_total_duration() {
+    let (service, mock, handle) =
+        setup_with_timeout(1_048_576, None, std::time::Duration::from_millis(200)).await;
+    let body = json!({"model":"configured-model","messages":[],"stream":true});
+    mock.mode.store(8, Ordering::SeqCst);
+    let response = service
+        .router()
+        .oneshot(request("/v1/chat/completions", body.clone()))
+        .await
+        .unwrap();
+    let raw = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+    assert!(std::str::from_utf8(&raw)
+        .unwrap()
+        .ends_with("data: [DONE]\n\n"));
+    mock.mode.store(9, Ordering::SeqCst);
+    let response = service
+        .router()
+        .oneshot(request("/v1/chat/completions", body))
+        .await
+        .unwrap();
+    assert!(to_bytes(response.into_body(), 1_048_576).await.is_err());
     handle.abort();
 }
 

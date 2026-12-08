@@ -13,9 +13,6 @@
         upstreamKeyFile: !!js process.env.CP_DSH_KEY_FILE
         caFile: !!js process.env.CP_DSH_CA_FILE
         workspace: !!js process.env.CP_DSH_WORKSPACE
-        timeoutMs: 90000
-        maxTokens: 512
-        contextWindow: 32768
         privateToolsOnly: false
 - id: agent-default-model
   config:

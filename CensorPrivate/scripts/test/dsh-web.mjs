@@ -162,7 +162,7 @@ try {
   for (const value of [...values, 'DEMO_SECRET_DO_NOT_SEND']) assert.ok(!wire.includes(value), 'raw privacy reached upstream: ' + value);
   for (const value of values) assert.equal(displayed.split(value).length, sample.split(value).length, 'restoration changed repeated business data: ' + value);
   assert.ok(!displayed.includes('DEMO_SECRET_DO_NOT_SEND'));
-  assert.ok(requests.every(payload => payload.stream === true && payload.thinking?.type === 'disabled'));
+  assert.ok(requests.every(payload => payload.stream === true && payload.thinking === undefined));
   assert.ok(requests.every(payload => payload.tools?.every(tool => tool.function.name === 'private_compute')), 'private-only profile must not advertise subagent tools');
   const privacyTab = page.getByRole('tab', { name: '隐私', exact: true });
   const trajectoryTab = page.getByRole('tab', { name: '轨迹', exact: true });

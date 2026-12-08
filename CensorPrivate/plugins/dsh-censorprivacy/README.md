@@ -71,7 +71,7 @@ export CENSORPRIVACY_TOKEN="$(<"$privacy_config_dir/gateway.token")"
 使用实际的 DSH 可执行文件和 `.tgz` 路径：
 
 ```bash
-/绝对路径/bin/dsh plugin --profile web add /绝对路径/dsh-censorprivacy-0.3.2.tgz
+/绝对路径/bin/dsh plugin --profile web add /绝对路径/censorprivacy-dsh-0.3.2.tgz
 /绝对路径/bin/dsh web
 ```
 
@@ -151,9 +151,11 @@ Web 和命令行默认同时开放 DSH 原生工具、内置 `private_compute` �
 | `baseURL` | gateway 为本机网关 origin；TLS 为上游 IPv4 origin |
 | `model` | 上游实际模型 ID |
 | `broker` | 私密工具服务，必须为 `http://127.0.0.1:端口` |
-| `timeoutMs` | 总超时，默认 `90000` 毫秒 |
-| `maxTokens` | 输出预算，插件默认 `512`；CensorPrivacy Web 启动器设为 `4096` |
-| `contextWindow` | 上下文窗口，默认 `32768` |
+| `timeoutMs` | gateway 连续无数据超时，默认 `300000` 毫秒；TLS direct 使用该值作为整次 JSON 请求超时 |
+| `maxTokens` | 默认输出预算 `256000`；调用方的 `maxTokens` 优先，无额外的 8192 上限 |
+| `contextWindow` | 上下文窗口，默认 `1048576`；Web/headless 启动器沿用插件默认值 |
+| `reasoningEffort` / `reasoningEfforts` | 可选的默认思考强度及可选项；DeepSeek 默认提供 `off`、`low`、`high`、`max`，未指定强度时沿用上游默认模式 |
+| `thinking` / `chatTemplateKwargs` | 可选的上游思考控制及 vLLM 模板参数，分别发送为 `thinking` / `chat_template_kwargs`；不强制关闭思考 |
 | `privateToolsOnly` | 默认 `false`；设为 `true` 时仅保留私密工具 |
 | `privateTools` | 认证 `GET /v1/private_tools` 返回的 `tools` 数组；启动器自动获取，手动集成可自行填入 |
 | `conversationSession` | 可选；适配器调用未传 `sessionId` 时显式指定会话。每会话独立配置，限 1–128 位 ASCII 字母、数字或 `-_.:` |
@@ -182,7 +184,7 @@ TLS 客户端从私有文件读取凭据，经 stdin 交给 curl。部署与演�
 bash scripts/build-dsh-plugin.sh
 ```
 
-该脚本自动构建浏览器文件，并输出 `dist/dsh-censorprivacy-0.3.2.tgz`，包含 Node 插件、只读桥和 `lib/client.js`。
+该脚本自动构建浏览器文件，并输出 `dist/censorprivacy-dsh-0.3.2.tgz`，包含 Node 插件、只读桥和 `lib/client.js`。
 
 只修改前端、暂不打包时，可单独构建或检查：
 
@@ -216,11 +218,11 @@ node plugins/dsh-censorprivacy/scripts/build-client.mjs --check
 **内容与流式响应**
 
 - 支持文本、原生工具调用与工具结果，兼容 DSH 0.2.2 的独立 `tool` 消息及早期嵌套 `tool-result`。
-- 模型目录仅声明文本输入。虽已实现新版图像请求元数据接口，图片、未知块、非空 reasoning、拒绝通道及无法映射的输出仍会被拒绝。
+- 模型目录仅声明文本输入。支持 `reasoning`、`reasoning_content`、`thinking` 文本推理通道，恢复引用并遮盖凭据，映射为 DSH reasoning 块；历史推理在下一轮请求时重新检测脱敏。图片、未知块、加密或结构化 reasoning、拒绝通道及无法映射的输出仍会被拒绝。
 - gateway 使用 `stream:true`，将 Chat Completions SSE 逐段映射为 DSH 事件。解码支持分片 UTF-8、CRLF、注释与多行 data，每帧校验通过后释放文字。
 - 工具参数在完整调用及 `[DONE]` 校验通过后才交给 DSH，截断、异常或取消不会触发不完整工具调用。上游返回 JSON 时按实际 Content-Type 完整校验，不额外请求。
-- 请求、响应各限 1 MiB，总超时覆盖整条流；取消或提前停止消费会关闭连接。JSON `tool_calls` 的可选 `index` 必须为非负安全整数；SSE 用它聚合分片，不传入工具参数。
-- 对 `deepseek-*` 模型显式发送 `thinking: {"type":"disabled"}`，其他模型不添加该参数；上游若仍返回非空 `reasoning_content`，继续拒绝响应。
+- 模型请求、响应各限 32 MiB；SSE 单帧仍有 1 MiB 边界。gateway 默认在连续 300 秒无数据时超时，持续到达的数据和心跳会重置计时；取消或提前停止消费会关闭连接。JSON `tool_calls` 的可选 `index` 必须为非负安全整数；SSE 用它聚合分片，不传入工具参数。
+- 未显式指定思考设置时，不添加关闭思考的参数；DeepSeek 的显式 `off` / `none` 映射为 `thinking: {"type":"disabled"}`，其他强度开启思考并传递 `reasoning_effort`。vLLM 的空附加字段与 `stop_reason` 会在网关内规范化。
 - 本机网关错误只显示允许列表中的固定原因码，不输出请求或上游错误正文。
 
 **私密工具**

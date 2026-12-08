@@ -17,10 +17,10 @@ const diagnostic = (target, status, raw) => {
   return new Error(`upstream_http_${status}${local ? '_' + code : ''}`);
 };
 
-export async function* requestChat(url, body, { token, timeoutMs = 90000, signal, conversation } = {}) {
+export async function* requestChat(url, body, { token, timeoutMs = 300000, signal, conversation } = {}) {
   const target = new URL(url), data = Buffer.from(JSON.stringify(body));
   if (target.username || target.password || !['http:', 'https:'].includes(target.protocol)) throw new Error('endpoint_invalid');
-  if (data.length > 1024 * 1024 || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 180000) throw new Error('request_limit');
+  if (data.length > 32 * 1024 * 1024 || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) throw new Error('request_limit');
   let request, response;
   const timer = setTimeout(() => request?.destroy(new Error('timeout')), timeoutMs);
   try {
@@ -34,13 +34,15 @@ export async function* requestChat(url, body, { token, timeoutMs = 90000, signal
       }, ok);
       // Keep the listener for errors occurring after response headers as well.
       request.on('error', no);
+      request.setTimeout(timeoutMs, () => request.destroy(new Error('timeout')));
       request.end(data);
     });
+    clearTimeout(timer);
     let size = 0;
     async function* bounded() {
       for await (const chunk of response) {
         size += chunk.length;
-        if (size > 1024 * 1024) throw new Error('response_limit');
+        if (size > 32 * 1024 * 1024) throw new Error('response_limit');
         yield chunk;
       }
     }
@@ -78,7 +80,7 @@ export function requestJSON(url, body, { token, timeoutMs = 90000, signal, metho
   if (target.username || target.password || !['http:', 'https:'].includes(target.protocol)) throw new Error('endpoint_invalid');
   if (!['GET', 'POST'].includes(method) || (method === 'GET' && body !== undefined)) throw new Error('request_invalid');
   const data = method === 'GET' ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body));
-  if (data.length > 1024 * 1024 || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 180000) throw new Error('request_limit');
+  if (data.length > 1024 * 1024 || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) throw new Error('request_limit');
   return new Promise((resolve, reject) => {
     let timer;
     const succeed = value => { clearTimeout(timer); resolve(value); };
@@ -115,8 +117,8 @@ export function requestJSON(url, body, { token, timeoutMs = 90000, signal, metho
 export async function tlsJSON(config, body, signal) {
   const target = new URL(config.baseURL);
   if (target.protocol !== 'https:' || !/^\d+\.\d+\.\d+\.\d+$/.test(target.hostname) || target.pathname !== '/' || target.search || target.hash || target.username || target.password) throw new Error('tls_ipv4_origin_required');
-  const timeoutMs = config.timeoutMs ?? 90000;
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 180000 || Buffer.byteLength(JSON.stringify(body)) > 1024 * 1024) throw new Error('request_limit');
+  const timeoutMs = config.timeoutMs ?? 300000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647 || Buffer.byteLength(JSON.stringify(body)) > 32 * 1024 * 1024) throw new Error('request_limit');
   const args = ['tls-run', '--broker', config.broker, '--token-file', config.tokenFile,
     '--run-state-file', config.runStateFile, '--native-library', config.nativeLibrary,
     '--workspace', config.workspace, '--timeout', String(Math.ceil(timeoutMs / 1000) + 5)];
@@ -140,7 +142,7 @@ export async function tlsJSON(config, body, signal) {
     const timer = setTimeout(() => child.kill('SIGTERM'), timeoutMs + 10000);
     child.stdout.on('data', chunk => {
       size += chunk.length;
-      if (size > 1024 * 1024) { exceeded = true; child.kill('SIGTERM'); }
+      if (size > 32 * 1024 * 1024) { exceeded = true; child.kill('SIGTERM'); }
       else chunks.push(chunk);
     });
     // tls-run diagnostics are fixed, but do not expose untrusted curl/provider output.

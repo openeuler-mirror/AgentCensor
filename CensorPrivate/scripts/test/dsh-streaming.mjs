@@ -35,9 +35,12 @@ const server = createServer(async (request, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const toolResult = body.messages.some(message => message.role === 'tool');
     if (current === 'tool' && !toolResult) {
+      response.write(chunk({ reasoning_content: '先检查工具参数😀' }));
       response.write(chunk({ tool_calls: [{ index: 0, id: 'compute-audit', type: 'function', function: { name: 'private_compute', arguments: '{"operation":"sum","refs":[]}' } }] }));
       response.end(chunk({}, 'tool_calls') + 'data: [DONE]\n\n'); return;
     }
+    if (toolResult) assert.ok(body.messages.some(message => message.role === 'assistant' && message.reasoning_content === '先检查工具参数😀'));
+    response.write(chunk({ reasoning: '检查完毕' }));
     const first = toolResult ? '工具完成，' : '第一段😀，';
     response.write(chunk({ role: 'assistant', content: first }));
     const timing = { first_sent: performance.now() }; timings.push(timing);
@@ -78,7 +81,7 @@ try {
       first_text_before_end_ms: timing.ended - firstSeen, no_duplicate_summary: true });
   }
   assert.equal(requests.length, 3);
-  assert.ok(requests.every(body => body.stream && body.thinking.type === 'disabled'));
+  assert.ok(requests.every(body => body.stream && body.thinking === undefined && body.max_tokens === 256000));
   report.passed = true;
   if (process.env.CP_DSH_STREAM_REPORT) await writeFile(process.env.CP_DSH_STREAM_REPORT, JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report));
