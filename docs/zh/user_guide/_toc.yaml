@@ -35,11 +35,6 @@ sections:
   - label: DSH 插件与进程树保护
     href: ./component_guide/censorguard_dsh.md
 
-- label: CensorPrivacy · 隐私保护
-  sections:
-  - label: 构建、网关与 Agent 接入
-    href: ../../../CensorPrivate/docs/README.md
-
 - label: CensorScope · 运行观测
   sections:
   - label: 组件概览
