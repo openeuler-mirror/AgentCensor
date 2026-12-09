@@ -1,0 +1,45 @@
+label: AgentCensor User Guide
+isManual: true
+description: Introduces the installation and usage of AgentCensor through CensorPivot as the unified entry point, covering the four components: transaction orchestration, file isolation, security governance, and runtime observability
+sections:
+
+- label: AgentCensor Overview
+  href: ./introduction.md
+
+- label: CensorPivot · Transaction Orchestration
+  sections:
+  - label: Component Overview
+    href: ./introduction/censorpivot.md
+  - label: Unified Installation, Startup, and DSH Integration
+    href: ./deployment_guide/deployment.md
+  - label: Submitting and Managing Transactions
+    href: ./usage_guide/censorpivot.md
+
+- label: CensorFS · File Isolation
+  sections:
+  - label: Component Overview
+    href: ./introduction/censorfs.md
+  - label: Command Line and File Versioning
+    href: ./usage_guide/censorfs_cli.md
+  - label: DeepSeek Harness and Parallel Worlds
+    href: ./deepseek_harness_guide/integration.md
+  - label: DeepSeek Harness In-Process Guide
+    href: ./deepseek_harness_guide/in_process.md
+
+- label: CensorGuard · Security Governance
+  sections:
+  - label: Component Overview
+    href: ./introduction/censorguard.md
+  - label: Policy Configuration and User Manual
+    href: ./usage_guide/censorguard.md
+  - label: DSH Plugin and Process Tree Protection
+    href: ./component_guide/censorguard_dsh.md
+
+- label: CensorScope · Runtime Observability
+  sections:
+  - label: Component Overview
+    href: ./introduction/censorscope.md
+  - label: Host Observability and Data Export
+    href: ./component_guide/censorscope.md
+  - label: DSH Plugin and Call Attribution
+    href: ./usage_guide/censorscope_plugins.md
